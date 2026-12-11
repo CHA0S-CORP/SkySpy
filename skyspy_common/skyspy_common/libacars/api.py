@@ -224,6 +224,14 @@ class ReassemblyContext:
         self._ptr = None
         self._lib = None
         self._destroyed = False
+        # The native la_reasm_ctx is a plain hash table with no locking of its
+        # own. Every native call that touches it - and destroy() - takes this
+        # lock, so calls sharing one context are serialised (decode_batch_async
+        # fans messages out over a thread pool) and the context can never be
+        # freed while a call that timed out on the asyncio side is still
+        # running in its worker thread (use-after-free). Re-entrant so
+        # destroy() is safe from __del__/__exit__ on the owning thread.
+        self._lock = threading.RLock()
         lib, _, _ = get_lib()
         if not lib:
             raise LibacarsDisabledError("libacars not available")
@@ -236,15 +244,25 @@ class ReassemblyContext:
         self._lib = lib
         ReassemblyContext._instances.add(self)
 
+    @property
+    def destroyed(self) -> bool:
+        """True once the native context has been freed."""
+        return self._destroyed
+
     def destroy(self) -> None:
-        """Explicitly destroy the reassembly context."""
+        """Explicitly destroy the reassembly context.
+
+        Blocks until any in-flight native call using this context has
+        returned, then frees it. Safe to call more than once.
+        """
         import contextlib
 
-        if not self._destroyed and self._lib and self._ptr:
-            with contextlib.suppress(Exception):
-                self._lib.la_reasm_ctx_destroy(self._ptr)
-            self._destroyed = True
-            self._ptr = None
+        with self._lock:
+            if not self._destroyed and self._lib and self._ptr:
+                with contextlib.suppress(Exception):
+                    self._lib.la_reasm_ctx_destroy(self._ptr)
+                self._destroyed = True
+                self._ptr = None
 
     def __del__(self):
         self.destroy()
@@ -383,20 +401,24 @@ def decode_acars_apps(
         # the CPDLC/ADS-C parsers (see _c_msg_dir).
         c_dir = _c_msg_dir(direction)
 
+        reassembled = False
         if reassembly_ctx and reg_b and timestamp is not None:
             tv_sec = int(timestamp)
             tv_usec = int((timestamp - tv_sec) * 1_000_000)
-            if backend == "cffi":
-                rx_time = ffi.new("timeval *", [tv_sec, tv_usec])[0]
-                node = lib.la_acars_apps_parse_and_reassemble(
-                    reg_b, label_b, text_b, c_dir, reassembly_ctx._ptr, rx_time
-                )
-            else:
-                rx_time = timeval(tv_sec, tv_usec)
-                node = lib.la_acars_apps_parse_and_reassemble(
-                    reg_b, label_b, text_b, c_dir, reassembly_ctx._ptr, rx_time
-                )
-        else:
+            # Serialise on the context and re-check it under the lock: it may
+            # have been destroyed (e.g. the caller's `with` block exited after
+            # an asyncio timeout) while this call was queued in the executor.
+            with reassembly_ctx._lock:
+                ctx_ptr = reassembly_ctx._ptr
+                if ctx_ptr and not reassembly_ctx._destroyed:
+                    if backend == "cffi":
+                        rx_time = ffi.new("timeval *", [tv_sec, tv_usec])[0]
+                    else:
+                        rx_time = timeval(tv_sec, tv_usec)
+                    node = lib.la_acars_apps_parse_and_reassemble(reg_b, label_b, text_b, c_dir, ctx_ptr, rx_time)
+                    reassembled = True
+        if not reassembled:
+            # No (live) reassembly context: decode the message on its own.
             node = lib.la_acars_decode_apps(label_b, text_b, c_dir)
 
         if not node or (backend == "cffi" and node == ffi.NULL):

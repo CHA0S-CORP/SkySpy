@@ -10,13 +10,15 @@
  * Compute the common screen-geometry values that both handlers need.
  * @returns {{ rect, clickX, clickY, centerX, centerY, maxRadius, pixelsPerNm }}
  */
-function computeClickGeometry(e, canvasRef, radarRange) {
+function computeClickGeometry(e, canvasRef, radarRange, mapMode) {
   const rect = canvasRef.current.getBoundingClientRect();
   const clickX = e.clientX - rect.left;
   const clickY = e.clientY - rect.top;
   const centerX = rect.width / 2;
   const centerY = rect.height / 2;
-  const maxRadius = Math.min(rect.width, rect.height) * 0.45;
+  // Must mirror latLonToScreen in hooks/useCanvasDraw.js: Pro projects with
+  // min(w,h)*0.45 px per radarRange; CRT uses a polar radius of min(w,h)*0.48.
+  const maxRadius = Math.min(rect.width, rect.height) * (mapMode === 'pro' ? 0.45 : 0.48);
   const pixelsPerNm = maxRadius / radarRange;
   return { rect, clickX, clickY, centerX, centerY, maxRadius, pixelsPerNm };
 }
@@ -93,6 +95,7 @@ export function handleCanvasClick(e, params) {
     setSelectedAirspace,
     setSelectedTaf,
     setSelectedSigmet,
+    getSigmetAtPoint,
     getAirmetAtPoint,
     setSelectedAirmet,
     setPopupPosition,
@@ -101,7 +104,8 @@ export function handleCanvasClick(e, params) {
   const { rect, clickX, clickY, centerX, centerY, maxRadius, pixelsPerNm } = computeClickGeometry(
     e,
     canvasRef,
-    radarRange
+    radarRange,
+    config.mapMode
   );
 
   // Phase 1.2: Measurement tool (Shift+click)
@@ -419,13 +423,14 @@ export function handleCanvasClick(e, params) {
         if (centerLat && centerLon) {
           const centerPos = getScreenPos(centerLat, centerLon);
           const clickDist = Math.sqrt((clickX - centerPos.x) ** 2 + (clickY - centerPos.y) ** 2);
-          // Only select airspace if nothing else is close (closestDist > 30)
-          if (closestDist > 30) {
+          // Only select airspace if no point-like item was hit (closestDist
+          // starts at 30 and only decreases on a hit)
+          if (closestDist >= 30) {
             closestDist = Math.min(clickDist, 25); // Cap distance for polygon items
             closest = as;
             closestType = 'airspace';
           }
-        } else if (closestDist > 30) {
+        } else if (closestDist >= 30) {
           // No center, just select if inside and nothing else is close
           closest = as;
           closestType = 'airspace';
@@ -433,6 +438,23 @@ export function handleCanvasClick(e, params) {
         }
       }
     });
+  }
+
+  // Check convective SIGMET polygons (point-in-polygon) if the overlay is
+  // enabled and no point-like item / airspace already won.
+  if (overlays.convectiveSigmets && getSigmetAtPoint && closestType !== 'aircraft') {
+    const clickLat = feederLat + ((centerY - clickY + proPanOffset.y) / pixelsPerNm) * (1 / 60);
+    const clickLon =
+      feederLon +
+      ((clickX - centerX - proPanOffset.x) / pixelsPerNm) *
+        (1 / 60) *
+        (1 / Math.cos((feederLat * Math.PI) / 180));
+    const sigmet = getSigmetAtPoint(clickLat, clickLon);
+    if (sigmet && closestDist > 25) {
+      closest = sigmet;
+      closestType = 'sigmet';
+      closestDist = 20;
+    }
   }
 
   // Check AIRMET areas (point-in-polygon) if the overlay is enabled and nothing
@@ -533,7 +555,8 @@ export function handleCanvasDoubleClick(e, params) {
   const { clickX, clickY, centerX, centerY, maxRadius, pixelsPerNm } = computeClickGeometry(
     e,
     canvasRef,
-    radarRange
+    radarRange,
+    config.mapMode
   );
 
   const getScreenPos = makeGetScreenPos({

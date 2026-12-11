@@ -3,6 +3,7 @@ import { Icon } from '../../primitives';
 import { useHashParamState } from '../../../../hooks/useHashParamState';
 import { useWildfires, useWildfireBundle } from '../../../../hooks/queries';
 import { CameraLightbox } from './CameraLightbox';
+import { sanitizeHtml, safeHttpUrl } from '../../../../lib/sanitize';
 
 function threatTier(score) {
   const s = typeof score === 'number' ? score : 0;
@@ -78,10 +79,14 @@ function ThreatGauge({ score, color, size = 76 }) {
 export function WildfiresScreen({ feederLocation, onOpenMap }) {
   const lat = feederLocation?.lat;
   const lon = feederLocation?.lon;
-  const { data, isLoading, isError, refetch, isFetching } = useWildfires(
-    { lat, lon, radiusNm: 500 },
-    { enabled: lat != null && lon != null }
-  );
+  // Always query: /system/status withholds the feeder location from anonymous
+  // visitors, and the wildfires endpoint defaults to the feeder position when
+  // lat/lon are omitted (undefined params are dropped by the API client).
+  const { data, isLoading, isError, refetch, isFetching } = useWildfires({
+    lat: lat ?? undefined,
+    lon: lon ?? undefined,
+    radiusNm: 500,
+  });
 
   const fires = useMemo(() => {
     const list = data?.wildfires || [];
@@ -122,7 +127,7 @@ export function WildfiresScreen({ feederLocation, onOpenMap }) {
     };
   }, [fires]);
 
-  const showData = lat != null && !isLoading && !isError;
+  const showData = !isLoading && !isError;
 
   return (
     <div className="v2-fires" data-testid="v2-wildfires-screen">
@@ -209,8 +214,7 @@ export function WildfiresScreen({ feederLocation, onOpenMap }) {
 
       <div className="v2-fires__body">
         <div className="v2-fires__list">
-          {lat == null && <div className="v2-fires__empty">No feeder location configured.</div>}
-          {lat != null && isLoading && (
+          {isLoading && (
             <>
               {[0, 1, 2, 3, 4].map((i) => (
                 <div key={i} className="v2-fires__skel" style={{ animationDelay: `${i * 90}ms` }} />
@@ -378,7 +382,7 @@ function FireDetail({ fire, onOpenMap }) {
               <span className="v2-fires__report-time">{ago(r.date_created) || ''}</span>
               <span
                 className="v2-fires__report-msg"
-                dangerouslySetInnerHTML={{ __html: r.message || '' }}
+                dangerouslySetInnerHTML={{ __html: sanitizeHtml(r.message) }}
               />
             </li>
           ))}
@@ -417,7 +421,11 @@ function FireDetail({ fire, onOpenMap }) {
             <ul className="v2-fires__feeds">
               {feeds.slice(0, 8).map((f) => (
                 <li key={f.feed_id} className="v2-fires__feed">
-                  <a href={f.listen_url} target="_blank" rel="noopener noreferrer">
+                  <a
+                    href={safeHttpUrl(f.listen_url) || undefined}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
                     <Icon name="radio" size={13} strokeWidth={1.7} />
                     <span>{f.name}</span>
                   </a>

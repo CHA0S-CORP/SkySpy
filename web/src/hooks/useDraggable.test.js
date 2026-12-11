@@ -243,6 +243,26 @@ describe('useDraggable', () => {
       expect(result.current.position.y).toBeGreaterThan(100);
     });
 
+    it('should read the start point from touches on touch start (no NaN)', () => {
+      const { result } = renderHook(() => useDraggable({ x: 100, y: 100 }));
+
+      // A TouchEvent has no clientX/clientY — only touches[]
+      const touchStart = {
+        ...createMouseEvent(undefined, undefined),
+        touches: [{ clientX: 200, clientY: 200 }],
+      };
+
+      act(() => {
+        result.current.dragProps.onTouchStart(touchStart);
+      });
+
+      act(() => {
+        touchMoveCb(createTouchEvent(250, 260));
+      });
+
+      expect(result.current.position).toEqual({ x: 150, y: 160 });
+    });
+
     it('should stop dragging on touch end', () => {
       const { result } = renderHook(() => useDraggable());
 

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import api from '../../../../lib/api';
 import { getClientId } from '../../../../lib/clientId';
-import { ACCESS_TOKEN_KEY } from '../../../../contexts/auth/tokenStorage';
+import { authFetch } from '../../../../lib/tokenRefresh';
 import { chatSessionKeys } from '../../../../hooks/queries/useChatSessionQueries';
 
 /** JSON headers + client id + the JWT bearer (when signed in). The assistant
@@ -10,10 +10,9 @@ import { chatSessionKeys } from '../../../../hooks/queries/useChatSessionQueries
  *  access_token cookie; in bearer-only mode (JWT_AUTH_COOKIE=False) the header
  *  is the ONLY way, so omitting it 401'd authorized users into the sign-in gate. */
 function assistantHeaders() {
-  const headers = { 'Content-Type': 'application/json', 'X-Client-Id': getClientId() };
-  const token = localStorage.getItem(ACCESS_TOKEN_KEY);
-  if (token) headers.Authorization = `Bearer ${token}`;
-  return headers;
+  // The bearer is attached by authFetch, which also refreshes an expired token
+  // and replays the request once instead of dropping the user into the gate.
+  return { 'Content-Type': 'application/json', 'X-Client-Id': getClientId() };
 }
 
 // How many prior turns to send so the agent remembers the conversation. The
@@ -39,7 +38,7 @@ export async function streamAsk(query, { onEvent, signal, context, history }) {
   const body = { query };
   if (context) body.context = context;
   if (history?.length) body.history = history;
-  const res = await fetch('/api/v1/assistant/stream/', {
+  const res = await authFetch('/api/v1/assistant/stream/', {
     method: 'POST',
     headers: assistantHeaders(),
     body: JSON.stringify(body),
@@ -119,6 +118,7 @@ export function useAssistantChat({
   const [suggestions, setSuggestions] = useState([]);
   const abortRef = useRef(null);
   const suggestSeqRef = useRef(0);
+  const loadSeqRef = useRef(0);
 
   // Mirror sessionId in a ref so the async send() reads the current session
   // without being re-created every time it changes.
@@ -138,7 +138,7 @@ export function useAssistantChat({
   // can show the sign-in gate before the first send.
   useEffect(() => {
     let alive = true;
-    fetch('/api/v1/assistant/suggest/', {
+    authFetch('/api/v1/assistant/suggest/', {
       method: 'POST',
       headers: assistantHeaders(),
       body: '{}',
@@ -181,6 +181,7 @@ export function useAssistantChat({
     abortRef.current?.abort();
     abortRef.current = null;
     suggestSeqRef.current++; // invalidate any in-flight suggestion fetch
+    loadSeqRef.current++; // ...and any in-flight session load
     setMessages([]);
     setSessionId(null);
     sessionIdRef.current = null;
@@ -198,8 +199,13 @@ export function useAssistantChat({
       abortRef.current = null;
       setBusy(false);
       setSuggestions([]);
+      // Latest request wins: a slow response for a previously-clicked session
+      // (or one that lands after New Chat / a new send) must not overwrite the
+      // thread the user is now looking at.
+      const seq = ++loadSeqRef.current;
       try {
         const data = await api.getChatSession(id);
+        if (seq !== loadSeqRef.current) return;
         const loaded = (data.messages || []).map(hydrateMessage);
         setMessages(loaded);
         setSessionId(id);
@@ -257,6 +263,7 @@ export function useAssistantChat({
       const query = (text || '').trim();
       if (!query || busy) return;
       setBusy(true);
+      loadSeqRef.current++; // a session load still in flight must not clobber this turn
       // Drop stale follow-up chips while this turn runs.
       suggestSeqRef.current++;
       setSuggestions([]);

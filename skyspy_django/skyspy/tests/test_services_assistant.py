@@ -263,6 +263,88 @@ class TestGetTools:
         assert all(len(compact[n]) <= len(full[n]) for n in full)
         assert sum(len(d) for d in compact.values()) < sum(len(d) for d in full.values())
 
+    @override_settings(ASSISTANT_TOOL_RETRIEVAL=True)
+    def test_query_prunes_to_relevant_categories(self):
+        pytest.importorskip("langchain_core")
+        names = {t.name for t in tools.get_tools(query="what's the METAR at KLAX?")}
+        # Weather category tools present; unrelated categories pruned.
+        assert "airport_weather" in names
+        assert "my_alert_rules" not in names and "socketio_reference" not in names
+        # Always-on core survives routing.
+        assert {"live_traffic_summary", "lookup_airframe"} <= names
+        assert len(names) < len(tools.TOOL_FUNCS)
+
+
+class TestSelectToolFuncs:
+    @override_settings(ASSISTANT_TOOL_RETRIEVAL=True)
+    def test_weather_query_selects_weather_category(self):
+        names = {fn.__name__ for fn in tools.select_tool_funcs("turbulence and winds near KJFK?")}
+        assert "turbulence_forecast" in names and "weather_nearby" in names
+        assert "decode_squawk" not in names
+
+    @override_settings(ASSISTANT_TOOL_RETRIEVAL=True)
+    def test_always_on_core_always_included(self):
+        names = {fn.__name__ for fn in tools.select_tool_funcs("decode squawk 7500")}
+        assert set(tools._ALWAYS_ON_TOOLS) <= names
+
+    @override_settings(ASSISTANT_TOOL_RETRIEVAL=True)
+    def test_unspecific_query_falls_back_to_full_set(self):
+        # No category keyword hit → never prune (full recall).
+        assert tools.select_tool_funcs("hello there") == list(tools.TOOL_FUNCS)
+
+    @override_settings(ASSISTANT_TOOL_RETRIEVAL=True)
+    def test_empty_query_returns_full_set(self):
+        assert tools.select_tool_funcs("") == list(tools.TOOL_FUNCS)
+        assert tools.select_tool_funcs(None) == list(tools.TOOL_FUNCS)
+
+    @override_settings(ASSISTANT_TOOL_RETRIEVAL=False)
+    def test_disabled_returns_full_set(self):
+        assert tools.select_tool_funcs("what's the METAR at KLAX?") == list(tools.TOOL_FUNCS)
+
+    @override_settings(ASSISTANT_TOOL_RETRIEVAL=True)
+    def test_adjacency_analytics_pulls_one_aircraft(self):
+        # Pure analytics query (no aircraft-specific word) still carries the
+        # one-aircraft tools via adjacency, for the drill-into-a-tail chain.
+        names = {fn.__name__ for fn in tools.select_tool_funcs("what's the busiest this week?")}
+        assert "platform_activity" in names  # analytics matched
+        assert "aircraft_track" in names  # pulled by adjacency, not a query keyword
+
+    @override_settings(ASSISTANT_TOOL_RETRIEVAL=True)
+    def test_word_boundary_blocks_substring_false_positive(self):
+        # "country" must NOT trip the analytics "count" keyword (naive substring bug).
+        names = {fn.__name__ for fn in tools.select_tool_funcs("what aircraft by country?")}
+        assert "lookup_airframe" in names  # one-aircraft matched via "aircraft"
+        assert "platform_activity" not in names  # analytics NOT falsely pulled
+        assert len(names) < len(tools.TOOL_FUNCS)
+
+    @override_settings(ASSISTANT_TOOL_RETRIEVAL=False)
+    def test_would_route_names_ignores_enable_flag(self):
+        # Shadow uses this to compute the hypothetical prune even when disabled.
+        would = tools.would_route_names("what's the METAR at KLAX?")
+        assert "airport_weather" in would and "my_alert_rules" not in would
+        assert len(would) < len(tools.TOOL_FUNCS)
+
+
+class TestRoutingShadow:
+    @override_settings(ASSISTANT_TOOL_RETRIEVAL_SHADOW=True, ASSISTANT_TOOL_RETRIEVAL=True)
+    def test_logs_missed_tools(self, caplog):
+        import logging
+
+        # A weather query would prune away my_alert_rules; if the agent called it,
+        # shadow flags it as missed.
+        with caplog.at_level(logging.INFO, logger="skyspy.services.assistant.agent"):
+            agent._log_routing_shadow("what's the METAR at KLAX?", {"airport_weather", "my_alert_rules"})
+        rec = [r.message for r in caplog.records if "routing_shadow" in r.message]
+        assert rec and "my_alert_rules" in rec[0]
+
+    @override_settings(ASSISTANT_TOOL_RETRIEVAL_SHADOW=False)
+    def test_noop_when_shadow_disabled(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.INFO, logger="skyspy.services.assistant.agent"):
+            agent._log_routing_shadow("anything", {"airport_weather"})
+        assert not [r for r in caplog.records if "routing_shadow" in r.message]
+
 
 class TestCompactMode:
     @override_settings(FEEDER_LAT=47.9377, FEEDER_LON=-121.9687, ACARS_ENABLED=True, SAFETY_MONITORING_ENABLED=False)
@@ -535,3 +617,425 @@ class TestGroundRouteContext:
             [{"hex": "DEAD01", "flight": "UAL5", "lat": 34.0, "lon": -118.0, "alt_baro": 35000, "distance_nm": 12}]
         )
         assert ctx["departures"] == [{"cs": "UAL5", "from": "KSFO", "to": "KJFK"}]
+
+
+# ---------------------------------------------------------------------------
+# Routing contract — pruning must never drop a tool a plain query needs
+# ---------------------------------------------------------------------------
+
+
+def _routed(query: str) -> set[str]:
+    return tools.would_route_names(query)
+
+
+class TestRoutingKeepsNeededTools:
+    """The system prompt's own worked examples and 'ALWAYS use this tool for…'
+    phrasings must keep the tools they tell the model to call."""
+
+    @pytest.mark.parametrize(
+        ("query", "needed"),
+        [
+            # agent._EXAMPLES — worked examples 1-3.
+            (
+                "Is N425SC circling my neighborhood?",
+                {"aircraft_track", "identify_law_enforcement", "airspace_near"},
+            ),
+            (
+                "Anything unusual tonight?",
+                {"platform_activity", "time_comparison", "find_safety_events", "detect_unusual_patterns"},
+            ),
+            (
+                "What's that military plane overhead?",
+                {"radar_filter", "identify_military", "military_reference"},
+            ),
+            # agent._MAPS_LINKS — the radar_filter asks.
+            ("live view of law enforcement aircraft", {"radar_filter"}),
+            ("show all GA aircraft", {"radar_filter"}),
+            ("military traffic on the map", {"radar_filter"}),
+            ("anything squawking emergency", {"radar_filter", "decode_squawk"}),
+            ("show me widebodies", {"radar_filter"}),
+            ("helicopters nearby", {"radar_filter"}),
+            ("show 737s within 50nm", {"radar_filter"}),
+            ("plot N882SD's track", {"plot_tracks"}),
+            # agent._CORE_RULES — ownership questions go to semantic_airframe_search.
+            ("which aircraft are owned by shell companies?", {"semantic_airframe_search"}),
+            ("aircraft registered to a trust", {"semantic_airframe_search"}),
+            # MORE TOOLS block.
+            ("any TFRs near me?", {"nearby_advisories"}),
+            ("any flight restrictions or advisories near me", {"nearby_advisories"}),
+            ("is anything watching or following me?", {"threat_assessment"}),
+            ("which plane flew the most today?", {"busiest_tails"}),
+            ("what am I alerting on?", {"my_alert_rules"}),
+            ("did my alerts fire?", {"my_alert_rules"}),
+            ("what's on the watch list?", {"watched_aircraft"}),
+            ("how high is that helicopter above the ground?", {"elevation_at"}),
+        ],
+    )
+    def test_query_keeps_needed_tools(self, query, needed):
+        assert needed <= _routed(query), f"{query!r} lost {sorted(needed - _routed(query))}"
+
+    def test_possessive_my_alone_does_not_prune(self):
+        # A bare "my" used to route to the 2-tool "user & station" category only.
+        names = _routed("what is over my house?")
+        assert names == {fn.__name__ for fn in tools.TOOL_FUNCS}
+
+    def test_always_on_core_survives_every_route(self):
+        for q in ("what's the METAR at KLAX?", "how do I use the REST API?", "did my alerts fire?"):
+            assert set(tools._ALWAYS_ON_TOOLS) <= _routed(q)
+
+    def test_scoped_query_is_still_pruned(self):
+        # Routing must keep paying for itself on a clearly-scoped question.
+        names = _routed("what's the METAR at KLAX?")
+        assert "airport_weather" in names
+        assert len(names) < len(tools.TOOL_FUNCS) // 2
+
+    @override_settings(ASSISTANT_TOOL_RETRIEVAL=True, ASSISTANT_TOOL_RETRIEVAL_SHADOW=True)
+    def test_shadow_mode_binds_full_toolset(self):
+        captured = {}
+
+        def _fake_get_tools(compact=False, query=None):
+            captured["query"] = query
+            return []
+
+        with (
+            patch("langchain_openai.ChatOpenAI", return_value=MagicMock()),
+            patch("langchain.agents.create_agent", return_value=MagicMock()),
+            patch.object(tools, "get_tools", side_effect=_fake_get_tools),
+        ):
+            agent._build_agent("what's the METAR at KLAX?")
+        # No query reaches get_tools in shadow mode => the full registry is bound.
+        assert captured["query"] is None
+
+
+# ---------------------------------------------------------------------------
+# Result truncation keeps the structure the app renders from
+# ---------------------------------------------------------------------------
+
+
+class TestStructuredTruncation:
+    def _points(self, n):
+        return [
+            {
+                "hex": f"A{i:05X}",
+                "callsign": f"UAL{i}",
+                "lat": 47.1234,
+                "lon": -122.1234,
+                "track": 123.4,
+                "altitude": 35000,
+                "type": "B738",
+                "distance_nm": round(i * 1.1, 1),
+                "military": False,
+                "squawk": "1234",
+            }
+            for i in range(n)
+        ]
+
+    def test_oversized_list_result_stays_parseable_and_mappable(self):
+        out = tools._json({"count": 60, "military_only": False, "aircraft": self._points(60)})
+        assert len(out) <= tools._max_result_chars()
+        data = json.loads(out)
+        assert data["_truncated"] is True and data["_omitted"]["aircraft"] > 0
+        # Closest-first rows survive, and the map still renders from the observation.
+        assert data["aircraft"][0]["hex"] == "A00000"
+        rendered = agent._map_from_obs("live_aircraft_map", out)
+        assert rendered and len(rendered["points"]) == len(data["aircraft"])
+
+    def test_small_result_is_untouched(self):
+        payload = {"count": 2, "aircraft": self._points(2)}
+        assert json.loads(tools._json(payload)) == payload
+
+    def test_radar_command_survives_truncation(self):
+        out = tools._json(
+            {
+                "label": "GA",
+                "count": 300,
+                "aircraft": self._points(120),
+                "radar": {"label": "GA", "match": {"ga": True}, "view": "fit"},
+            }
+        )
+        cmd = agent._radar_from_obs(out)
+        assert cmd and cmd["match"] == {"ga": True}
+
+    def test_decimate_keeps_both_ends(self):
+        seq = list(range(10))
+        out = tools._decimate(seq)
+        assert out[0] == 0 and out[-1] == 9 and len(out) < len(seq)
+
+    def test_long_track_still_renders_a_polyline(self):
+        from datetime import UTC, datetime, timedelta
+
+        base = datetime(2026, 1, 1, tzinfo=UTC)
+        rows = [
+            {
+                "latitude": 47.0 + i * 0.001,
+                "longitude": -122.0 - i * 0.001,
+                "altitude_baro": 12000,
+                "track": 123.4,
+                "vertical_rate": -640,
+                "timestamp": base + timedelta(seconds=10 * i),
+            }
+            for i in range(200)
+        ]
+        with (
+            patch.object(tools, "_resolve_to_hex", return_value="ABC123"),
+            patch.object(tools, "_query_track_rows", return_value=(len(rows), rows)),
+        ):
+            out = tools.aircraft_track("ABC123", points=200)
+        assert len(out) <= tools._max_result_chars()
+        data = json.loads(out)
+        assert data["downsampled"] is True
+        # Thinned evenly, not tail-chopped: first and last fixes are both kept.
+        assert data["track"][0]["lat"] == rows[0]["latitude"]
+        assert data["track"][-1]["lat"] == rows[-1]["latitude"]
+        rendered = agent._map_from_obs("aircraft_track", out)
+        assert rendered and rendered["polyline"] is True
+
+    @override_settings(ASSISTANT_CONTEXT_WINDOW=0, ASSISTANT_CONTEXT_WINDOW_AUTO=True, ASSISTANT_MAX_RESULT_CHARS=6000)
+    def test_auto_detected_small_window_shrinks_result_cap(self):
+        from django.core.cache import cache
+
+        cache.set(tools.CTX_DETECT_CACHE_KEY, 8192, 60)
+        assert tools._max_result_chars() == tools._COMPACT_RESULT_CHARS
+        cache.set(tools.CTX_DETECT_CACHE_KEY, 131072, 60)
+        assert tools._max_result_chars() == 6000
+
+
+class TestToolFixes:
+    def test_six_char_callsign_is_not_treated_as_hex(self, db):
+        from django.utils import timezone
+
+        from skyspy.models import AircraftSighting
+
+        AircraftSighting.objects.create(
+            timestamp=timezone.now(), icao_hex="A1B2C3", callsign="UAL123", latitude=47.0, longitude=-122.0
+        )
+        by_callsign = json.loads(tools.find_sightings("UAL123"))
+        assert by_callsign["count"] >= 1
+        by_hex = json.loads(tools.find_sightings("a1b2c3"))
+        assert by_hex["count"] >= 1
+
+    def test_photo_tool_failure_becomes_error_json(self):
+        with patch.object(tools, "_resolve_to_hex", side_effect=RuntimeError("db down")):
+            data = json.loads(tools.fetch_airframe_photo("N882SD"))
+        assert "error" in data and data["tool"] == "fetch_airframe_photo"
+
+
+# ---------------------------------------------------------------------------
+# Context-window probe caching
+# ---------------------------------------------------------------------------
+
+
+class TestContextWindowProbe:
+    _AUTO = {
+        "ASSISTANT_CONTEXT_WINDOW": 0,
+        "ASSISTANT_CONTEXT_WINDOW_AUTO": True,
+        "LLM_API_URL": "http://vllm:8000/v1",
+        "LLM_MODEL": "served-model",
+        "ASSISTANT_MODEL": "",
+    }
+
+    @staticmethod
+    def _spy_cache_set():
+        from django.core.cache import caches
+
+        backend = caches["default"]
+        return patch.object(backend, "set", wraps=backend.set)
+
+    def test_failed_probe_is_only_cached_briefly(self):
+        with (
+            override_settings(**self._AUTO),
+            patch("skyspy.services.http_client.get_json", return_value=None),
+            self._spy_cache_set() as cache_set,
+        ):
+            assert agent._detect_context_window() == 0
+        key, value, ttl = cache_set.call_args.args
+        assert key == tools.CTX_DETECT_CACHE_KEY
+        assert value == 0 and ttl == agent._CTX_DETECT_MISS_TTL
+
+    def test_successful_probe_is_cached_long(self):
+        payload = {"data": [{"id": "served-model", "max_model_len": 8192}]}
+        with (
+            override_settings(**self._AUTO),
+            patch("skyspy.services.http_client.get_json", return_value=payload),
+            self._spy_cache_set() as cache_set,
+        ):
+            assert agent._detect_context_window() == 8192
+        assert cache_set.call_args.args[2] == agent._CTX_DETECT_TTL
+
+    def test_single_unnamed_model_is_used(self):
+        payload = {"data": [{"id": "something-else", "max_model_len": 8192}]}
+        with (
+            override_settings(**self._AUTO),
+            patch("skyspy.services.http_client.get_json", return_value=payload),
+        ):
+            assert agent._detect_context_window() == 8192
+
+    def test_unmatched_model_among_many_is_not_guessed(self):
+        payload = {"data": [{"id": "tiny", "max_model_len": 4096}, {"id": "big", "max_model_len": 131072}]}
+        with (
+            override_settings(**self._AUTO),
+            patch("skyspy.services.http_client.get_json", return_value=payload),
+        ):
+            assert agent._detect_context_window() == 0
+
+
+# ---------------------------------------------------------------------------
+# Run deadline (ASSISTANT_TIMEOUT bounds the whole run) + partial-result fields
+# ---------------------------------------------------------------------------
+
+
+def _ai(content="", tool_calls=None):
+    from langchain_core.messages import AIMessage
+
+    return AIMessage(content=content, tool_calls=tool_calls or [])
+
+
+def _tool_msg(content, name, call_id="call_1"):
+    from langchain_core.messages import ToolMessage
+
+    return ToolMessage(content=content, name=name, tool_call_id=call_id)
+
+
+class TestRunDeadline:
+    _LOCAL_LLM = {
+        "ASSISTANT_ENABLED": True,
+        "LLM_ENABLED": True,
+        "LLM_API_URL": "http://vllm:8000/v1",
+        "LLM_API_KEY": "",
+    }
+
+    def _partial_state(self):
+        call = {"id": "call_1", "name": "lookup_airframe", "args": {"identifier": "N1"}, "type": "tool_call"}
+        return {
+            "messages": [
+                _ai(tool_calls=[call]),
+                _tool_msg('{"icao_hex":"ABC123","registration":"N1"}', "lookup_airframe"),
+            ]
+        }
+
+    def test_ask_deadline_finishes_through_synthesis(self):
+        state = self._partial_state()
+
+        def _stream(*args, **kwargs):
+            while True:  # never settles — only the deadline can end this run
+                yield state
+
+        fake = MagicMock()
+        fake.stream.side_effect = _stream
+        with (
+            override_settings(**self._LOCAL_LLM, ASSISTANT_TIMEOUT=60),
+            patch.object(agent, "_build_agent", return_value=fake),
+            patch.object(agent, "_run_deadline", return_value=0.0),  # already expired
+            patch.object(agent, "_force_final_answer", return_value="Synthesized from data.") as synth,
+        ):
+            result = agent.ask("keep going")
+        assert result["status"] == "ok"
+        assert result["answer"] == "Synthesized from data."
+        # The gathered tool data fed the synthesis, on a short capped timeout.
+        assert synth.call_args.args[3] == ['{"icao_hex":"ABC123","registration":"N1"}']
+        assert 0 < synth.call_args.kwargs["timeout"] <= agent._TIMEOUT_SYNTHESIS_CAP_S
+        # Work already done is not thrown away.
+        assert result["steps"][0]["tool"] == "lookup_airframe"
+        assert result["sources"] == [{"icao_hex": "ABC123", "registration": "N1"}]
+
+    def test_ask_deadline_without_synthesis_reports_incomplete(self):
+        state = self._partial_state()
+        fake = MagicMock()
+        fake.stream.side_effect = lambda *a, **k: iter([state, state])
+        with (
+            override_settings(**self._LOCAL_LLM),
+            patch.object(agent, "_build_agent", return_value=fake),
+            patch.object(agent, "_run_deadline", return_value=0.0),
+            patch.object(agent, "_force_final_answer", return_value=""),
+        ):
+            result = agent.ask("keep going")
+        assert result["status"] == "incomplete"
+        assert "time" in result["answer"]
+        assert result.get("error") is None
+
+    def test_ask_finished_answer_is_kept_even_past_deadline(self):
+        fake = MagicMock()
+        fake.stream.side_effect = lambda *a, **k: iter([{"messages": [_ai("All quiet.")]}])
+        with (
+            override_settings(**self._LOCAL_LLM),
+            patch.object(agent, "_build_agent", return_value=fake),
+            patch.object(agent, "_run_deadline", return_value=0.0),
+            patch.object(agent, "_force_final_answer") as synth,
+        ):
+            result = agent.ask("anything?")
+        assert result["status"] == "ok" and result["answer"] == "All quiet."
+        synth.assert_not_called()
+
+    def test_ask_recursion_limit_keeps_gathered_renders(self):
+        from langgraph.errors import GraphRecursionError
+
+        call = {"id": "call_1", "name": "fetch_airframe_photo", "args": {"aircraft": "N1"}, "type": "tool_call"}
+        state = {
+            "messages": [
+                _ai(tool_calls=[call]),
+                _tool_msg('{"icao_hex":"ABC123","registration":"N1"}', "fetch_airframe_photo"),
+            ]
+        }
+
+        def _stream(*args, **kwargs):
+            yield state
+            raise GraphRecursionError("Recursion limit reached")
+
+        fake = MagicMock()
+        fake.stream.side_effect = _stream
+        with (
+            override_settings(**self._LOCAL_LLM),
+            patch.object(agent, "_build_agent", return_value=fake),
+            patch.object(agent, "_force_final_answer", return_value="Here it is."),
+        ):
+            result = agent.ask("show me N1")
+        assert result["status"] == "ok"
+        assert result["photos"] and result["photos"][0]["src"].endswith("/ABC123")
+        assert result["steps"][0]["tool"] == "fetch_airframe_photo"
+
+    async def test_astream_deadline_ends_with_final_not_error(self):
+        import asyncio
+
+        async def _events(*args, **kwargs):
+            yield {"event": "on_tool_start", "name": "lookup_airframe", "data": {"input": {}}}
+            yield {
+                "event": "on_tool_end",
+                "name": "lookup_airframe",
+                "data": {"output": '{"icao_hex":"ABC123","registration":"N1"}'},
+            }
+            await asyncio.sleep(30)  # a hung model call — only the deadline ends it
+            yield {"event": "never"}
+
+        fake = MagicMock()
+        fake.astream_events = _events
+        with (
+            override_settings(**self._LOCAL_LLM, ASSISTANT_TIMEOUT=2),
+            patch.object(agent, "_build_agent", return_value=fake),
+            patch.object(agent, "_force_final_answer", return_value="Best effort answer.") as synth,
+        ):
+            events = [e async for e in agent.astream("hang")]
+        types = [e["type"] for e in events]
+        assert "error" not in types and types[-1] == "final"
+        assert events[-1]["answer"] == "Best effort answer."
+        assert events[-1]["sources"] == [{"icao_hex": "ABC123", "registration": "N1"}]
+        assert synth.call_args.args[3] == ['{"icao_hex":"ABC123","registration":"N1"}']
+
+    @override_settings(ASSISTANT_TIMEOUT=0)
+    def test_no_deadline_when_timeout_unset(self):
+        assert agent._run_deadline() is None
+
+    def test_force_final_puts_system_first_and_one_user_turn(self):
+        captured = {}
+
+        class _LLM:
+            def invoke(self, messages):
+                captured["messages"] = messages
+                return MagicMock(content="ok")
+
+        history = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "reply"}]
+        with patch("langchain_openai.ChatOpenAI", return_value=_LLM()):
+            assert agent._force_final_answer("the question", None, history, ["tool data"]) == "ok"
+        roles = [m["role"] for m in captured["messages"]]
+        assert roles == ["system", "user", "assistant", "user"]
+        last = captured["messages"][-1]["content"]
+        assert "the question" in last and "Data gathered so far" in last and "tool data" in last

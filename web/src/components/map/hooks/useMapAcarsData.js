@@ -13,6 +13,9 @@ const safeJson = async (res) => {
   }
 };
 
+// How long a failed / empty callsign→hex lookup is remembered before a retry
+const CALLSIGN_RETRY_MS = 5 * 60 * 1000;
+
 /**
  * Hook for managing ACARS data on the map view.
  * Handles ACARS status polling, real-time WS messages, initial history fetch,
@@ -108,15 +111,25 @@ export function useMapAcarsData({
     return () => clearInterval(interval);
   }, [showAcarsPanel, config.apiBaseUrl, wsConnected]);
 
+  // Callsign lookups in flight / already attempted (callsign -> timestamp), so the
+  // effect below (which re-runs on every aircraft tick) asks at most once per
+  // callsign; failed/empty lookups may retry after CALLSIGN_RETRY_MS.
+  const pendingCallsignsRef = useRef(new Set());
+  const attemptedCallsignsRef = useRef(new Map());
+
   // Lookup hex values from history API for ACARS messages with callsign but no icao_hex
   useEffect(() => {
     if (!showAcarsPanel || acarsMessages.length === 0) return;
 
+    const now = Date.now();
     const callsignsToLookup = new Set();
     for (const msg of acarsMessages) {
       if (msg.callsign && !msg.icao_hex) {
         const cs = msg.callsign.trim().toUpperCase();
         if (callsignHexCache[cs]) continue;
+        if (pendingCallsignsRef.current.has(cs)) continue;
+        const attemptedAt = attemptedCallsignsRef.current.get(cs);
+        if (attemptedAt !== undefined && now - attemptedAt < CALLSIGN_RETRY_MS) continue;
         const hasMatch = aircraft.some((ac) => callsignsMatch(cs, ac.flight));
         if (!hasMatch) {
           callsignsToLookup.add(cs);
@@ -129,8 +142,10 @@ export function useMapAcarsData({
     const lookupCallsigns = async () => {
       const baseUrl = config.apiBaseUrl || '';
       const lookups = Array.from(callsignsToLookup).slice(0, 10);
+      lookups.forEach((cs) => pendingCallsignsRef.current.add(cs));
 
       for (const callsign of lookups) {
+        attemptedCallsignsRef.current.set(callsign, Date.now());
         try {
           let data;
           if (wsRequest && wsConnected) {
@@ -162,6 +177,8 @@ export function useMapAcarsData({
           }
         } catch (err) {
           // Silently fail - link just won't work for this callsign
+        } finally {
+          pendingCallsignsRef.current.delete(callsign);
         }
       }
     };

@@ -2,6 +2,7 @@
 package radio
 
 import (
+	"math"
 	"math/rand"
 	"strconv"
 	"strings"
@@ -101,8 +102,17 @@ type Model struct {
 	FilterFrequency string
 }
 
-// NewModel creates a new radio display model
+// NewModel creates a new radio display model with an anonymous connection
 func NewModel(cfg *config.Config, mode DisplayMode) *Model {
+	return NewModelWithAuth(cfg, mode, nil)
+}
+
+// NewModelWithAuth creates a new radio display model. authProvider (may be
+// nil) supplies the credentials for the server connection.
+func NewModelWithAuth(cfg *config.Config, mode DisplayMode, authProvider ws.AuthProvider) *Model {
+	client := ws.NewClientWithAuth(cfg.Connection.Host, cfg.Connection.Port, cfg.Connection.ReconnectDelay, authProvider)
+	client.SetSecure(cfg.Connection.TLS)
+
 	t := theme.Get(cfg.Display.Theme)
 
 	specWidth := 32
@@ -124,12 +134,44 @@ func NewModel(cfg *config.Config, mode DisplayMode) *Model {
 		FreqDisp:      ui.NewFrequencyDisplay(t),
 		Config:        cfg,
 		Theme:         t,
-		WSClient:      ws.NewClient(cfg.Connection.Host, cfg.Connection.Port, cfg.Connection.ReconnectDelay),
+		WSClient:      client,
 	}
+}
+
+// applyFrequencyFilter honors --frequency: the display locks onto the
+// requested frequency (matching "1090", "1090.000", "136.9", ...) and stops
+// scanning. An unknown frequency is added to the list so the lock is visible.
+func (m *Model) applyFrequencyFilter() {
+	want := strings.TrimSpace(m.FilterFrequency)
+	if want == "" || m.FreqDisp == nil {
+		return
+	}
+	wantMHz, err := strconv.ParseFloat(want, 64)
+	if err != nil {
+		return
+	}
+	idx := -1
+	for i, f := range m.FreqDisp.Frequencies {
+		if mhz, parseErr := strconv.ParseFloat(f.Freq, 64); parseErr == nil && math.Abs(mhz-wantMHz) < 0.0005 {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		m.FreqDisp.Frequencies = append(m.FreqDisp.Frequencies, ui.FrequencyInfo{
+			Freq: strconv.FormatFloat(wantMHz, 'f', 3, 64), Label: "USER", Active: true,
+		})
+		idx = len(m.FreqDisp.Frequencies) - 1
+	}
+	m.FreqDisp.Frequencies[idx].Active = true
+	m.FreqDisp.CurrentIdx = idx
+	m.FreqDisp.ScanPos = idx * 10
+	m.ScanMode = false
 }
 
 // Init initializes the model
 func (m *Model) Init() tea.Cmd {
+	m.applyFrequencyFilter()
 	m.WSClient.Start()
 
 	return tea.Batch(
@@ -156,15 +198,23 @@ func tickCmd() tea.Cmd {
 
 func aircraftMsgCmd(client *ws.Client) tea.Cmd {
 	return func() tea.Msg {
-		msg := <-client.AircraftMessages()
-		return aircraftMsg(msg)
+		select {
+		case msg := <-client.AircraftMessages():
+			return aircraftMsg(msg)
+		case <-client.Done():
+			return nil
+		}
 	}
 }
 
 func acarsMsgCmd(client *ws.Client) tea.Cmd {
 	return func() tea.Msg {
-		msg := <-client.ACARSMessages()
-		return acarsMsg(msg)
+		select {
+		case msg := <-client.ACARSMessages():
+			return acarsMsg(msg)
+		case <-client.Done():
+			return nil
+		}
 	}
 }
 

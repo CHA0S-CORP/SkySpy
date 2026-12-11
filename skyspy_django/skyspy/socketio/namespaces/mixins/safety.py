@@ -156,8 +156,16 @@ class SafetyHandlerMixin:
                 "ground_speed": (event.aircraft_snapshot or {}).get("gs"),
                 "vertical_rate": (event.aircraft_snapshot or {}).get("baro_rate"),
                 "details": event.details or {},
+                # Second aircraft (proximity/TCAS pairs) + raw telemetry snapshots
+                # for the event detail page. Additive - existing keys unchanged.
+                "icao_2": event.icao_hex_2,
+                "icao_hex_2": event.icao_hex_2,
+                "callsign_2": event.callsign_2,
+                "aircraft_snapshot": event.aircraft_snapshot,
+                "aircraft_snapshot_2": event.aircraft_snapshot_2,
             }
-        except SafetyEvent.DoesNotExist:
+        except (SafetyEvent.DoesNotExist, ValueError, TypeError):
+            # ValueError/TypeError: non-numeric id from the client
             return {"error": "not_found", "error_type": "not_found"}
 
     @sync_to_async

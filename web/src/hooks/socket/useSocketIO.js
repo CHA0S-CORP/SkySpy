@@ -76,6 +76,7 @@ export function useSocketIO({
   const subscribersRef = useRef(new Map());
   // Store internal event handlers for cleanup
   const internalHandlersRef = useRef(null);
+  const wasEnabledRef = useRef(false);
 
   // Store callbacks in refs to avoid stale closures
   const onConnectRef = useRef(onConnect);
@@ -430,7 +431,19 @@ export function useSocketIO({
     enabledRef.current = enabled;
 
     if (enabled) {
+      wasEnabledRef.current = true;
       connect();
+    } else if (wasEnabledRef.current) {
+      // Disabled after having been connected: the cleanup below tore the socket
+      // down with its handlers already detached, so no 'disconnect' event fired.
+      // Reset state and notify the consumer ourselves — otherwise connected /
+      // isReady stay true and consumers keep stale data while switched off.
+      wasEnabledRef.current = false;
+      setConnected(false);
+      setIsReady(false);
+      setConnecting(false);
+      setReconnectAttempt(0);
+      onDisconnectRef.current?.('io client disconnect');
     }
 
     return () => {

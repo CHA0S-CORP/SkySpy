@@ -30,9 +30,11 @@ export function EventHeader({
       });
   }, [eventId]);
 
+  // Exactly one navigation: the owner's onClose when given, else the safety
+  // history list. Doing both pushed a history entry and then popped it again.
   const handleBack = useCallback(() => {
-    window.location.hash = '#history?data=safety';
-    onClose?.();
+    if (onClose) onClose();
+    else window.location.hash = '#history?data=safety';
   }, [onClose]);
 
   return (

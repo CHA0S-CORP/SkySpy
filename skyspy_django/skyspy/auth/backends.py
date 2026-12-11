@@ -41,7 +41,7 @@ class OIDCAuthenticationBackend:
             return None
 
         # Get issuer from claims or settings
-        issuer = claims.get("iss", getattr(settings, "OIDC_PROVIDER_URL", ""))
+        issuer = claims.get("iss") or self._configured_issuer()
 
         try:
             with transaction.atomic():
@@ -87,14 +87,18 @@ class OIDCAuthenticationBackend:
         # Require email_verified claim to be True before linking to prevent account takeover
         email_verified = claims.get("email_verified") is True
         if allow_email_linking and email and email_verified:
-            try:
-                user = User.objects.get(email=email)
-                # Link existing user to OIDC
+            # email is not unique on auth.User: with duplicates .get() raised
+            # MultipleObjectsReturned (a 500 on every login for that address),
+            # and picking one arbitrarily would link the wrong account. Link
+            # only when the match is unambiguous.
+            candidates = list(User.objects.filter(email__iexact=email)[:2])
+            if len(candidates) == 1:
+                user = candidates[0]
                 logger.info(f"Linking existing user {user.username} to OIDC via verified email {email}")
                 self._create_or_update_profile(user, claims, subject, issuer)
                 return user
-            except User.DoesNotExist:
-                pass
+            if len(candidates) > 1:
+                logger.warning(f"OIDC email linking skipped: multiple local accounts share {email}")
         elif allow_email_linking and email and not email_verified:
             logger.warning(f"OIDC email linking skipped: email {email} is not verified")
 
@@ -186,6 +190,22 @@ class OIDCAuthenticationBackend:
         except (AttributeError, DatabaseError, KeyError, TypeError) as e:
             logger.debug(f"Could not update OIDC profile for {user.username}: {e}")
 
+    @staticmethod
+    def _configured_issuer() -> str:
+        """Issuer for claims that carry no ``iss`` (userinfo fallback).
+
+        Must be the discovered issuer — the same value ID tokens carry — not the
+        raw OIDC_PROVIDER_URL, which often differs by a trailing slash/realm
+        path and would file the same person under a second issuer.
+        """
+        provider = getattr(settings, "OIDC_PROVIDER_URL", "") or ""
+        try:
+            from skyspy.auth.oidc import get_endpoints
+
+            return (get_endpoints() or {}).get("issuer") or provider
+        except Exception:  # broad: discovery is network I/O; never fail a login on it
+            return provider
+
     def _assign_roles_from_claims(self, user, claims):
         """
         Assign roles based on OIDC claim mappings.
@@ -221,6 +241,16 @@ class OIDCAuthenticationBackend:
                 defaults={"assigned_by": None},  # System-assigned
             )
 
+        # Revoke system-assigned roles the IdP no longer grants. Without this a
+        # user removed from the IdP's admin group kept the mapped role forever
+        # (roles were only ever added). Roles an administrator assigned by hand
+        # (assigned_by set) are left alone.
+        stale = UserRole.objects.filter(user=user, assigned_by__isnull=True).exclude(role__in=matched_roles)
+        revoked = list(stale.values_list("role__name", flat=True))
+        if revoked:
+            stale.delete()
+            logger.info(f"Revoked OIDC-assigned roles {revoked} from user {user.username}")
+
         logger.info(f"Assigned {len(matched_roles)} roles to user {user.username} from OIDC claims")
 
 
@@ -239,11 +269,12 @@ class LocalAuthenticationBackend:
         try:
             user = User.objects.get(username=username)
         except User.DoesNotExist:
-            # Try email as username
-            try:
-                user = User.objects.get(email=username)
-            except User.DoesNotExist:
+            # Try email as username — only when exactly one account has it
+            # (email isn't unique; .get() raised MultipleObjectsReturned).
+            candidates = list(User.objects.filter(email=username)[:2])
+            if len(candidates) != 1:
                 return None
+            user = candidates[0]
 
         if user.check_password(password):
             # Ensure profile exists

@@ -14,13 +14,12 @@ from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from skyspy.api.params import parse_int
 from skyspy.auth.authentication import APIKeyAuthentication, OptionalJWTAuthentication
-from skyspy.auth.permissions import CanUseLLM, FeatureBasedPermission
+from skyspy.auth.permissions import CanUseLLM, FeatureBasedPermission, RequirePermissions
 from skyspy.models import SafetyEvent
 from skyspy.serializers.safety import (
     AircraftSafetyStatsSerializer,
@@ -41,6 +40,9 @@ class SafetyEventViewSet(viewsets.ModelViewSet):
     filter_backends = [DjangoFilterBackend]
     filterset_fields = ["event_type", "severity", "icao_hex", "acknowledged"]
     http_method_names = ["get", "post", "delete"]
+    # Acknowledging is deliberately open to anonymous visitors in
+    # AUTH_MODE=public (the map alarm UI silences an event without login).
+    anonymous_write_actions = {"acknowledge", "unacknowledge"}
 
     def get_permissions(self):
         """Creating or deleting safety events always requires authentication.
@@ -51,7 +53,10 @@ class SafetyEventViewSet(viewsets.ModelViewSet):
         the existing AUTH_MODE-based behavior.
         """
         if self.action in ("create", "destroy", "generate_test"):
-            return [IsAuthenticated()]
+            # Authenticated in every mode (no dev bypass, as before) AND, outside
+            # public mode, the safety.manage role permission — a bare
+            # IsAuthenticated let any viewer fabricate/delete events in hybrid.
+            return [RequirePermissions.with_perms("safety.manage", dev_bypass=False)()]
         # The AI event explainer is an LLM call (cost/abuse) — gate it like the
         # rest of the AI features so anonymous users can't spend tokens.
         if self.action == "ai_summary":
@@ -200,11 +205,7 @@ class SafetyEventViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=["get"])
     def aircraft(self, request):
         """Get per-aircraft safety statistics."""
-        try:
-            hours = int(request.query_params.get("hours", 24))
-            hours = min(hours, 720)  # Cap at 30 days
-        except (ValueError, TypeError):
-            hours = 24
+        hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=720)  # cap 30 days
         cutoff = timezone.now() - timedelta(hours=hours)
 
         # Get aircraft with events
@@ -421,6 +422,8 @@ class ActiveSafetyEventAcknowledgeView(APIView):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [FeatureBasedPermission]
+    # Same deliberate public-mode behavior as SafetyEventViewSet.acknowledge.
+    allow_anonymous_write = True
 
     @extend_schema(
         summary="Acknowledge active safety event",

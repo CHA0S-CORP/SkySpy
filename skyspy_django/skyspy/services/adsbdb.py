@@ -32,13 +32,30 @@ _ROUTE_TTL = 60 * 60 * 24  # routes drift more (schedule changes) — 1 day
 _RATE = (60, 60)  # 60 requests / minute
 
 
-def _get(path: str) -> dict | None:
-    payload = http_client.get_json(f"{_API_BASE}/{path}", source=SOURCE, rate=_RATE, timeout=12.0)
+# How long a lookup that could NOT be performed (circuit open, our own rate limit,
+# timeout, 5xx) is remembered. Short: it only damps a retry storm.
+_UNAVAILABLE_TTL = 60
+
+
+def _get(path: str) -> tuple[dict | None, bool]:
+    """Query adsbdb. Returns ``(response, answered)``.
+
+    ``answered`` is True only when adsbdb itself replied — with a hit, or with a
+    definitive "unknown" (HTTP 200/4xx). It is False when we never got an answer
+    (circuit open, local 60/min rate limit, network error, 5xx). Callers must not
+    long-term negative-cache an unanswered lookup: doing so stamped every hex /
+    callsign looked up during a brief outage or burst as "unknown" for 7 days / 24h.
+    """
+    payload, status = http_client.get_json_with_status(f"{_API_BASE}/{path}", source=SOURCE, rate=_RATE, timeout=12.0)
+    # 200 = hit (or a wrapped "unknown"), 404/400 = unknown / malformed id. Any
+    # other status (auth wall, proxy error page) is not an answer about the id.
+    if status not in (200, 400, 404):
+        return None, False
     if not isinstance(payload, dict):
-        return None
+        return None, True
     # adsbdb wraps hits in {"response": ...} and misses as {"response": "unknown ..."}.
     response = payload.get("response")
-    return response if isinstance(response, dict) else None
+    return (response if isinstance(response, dict) else None), True
 
 
 def get_aircraft_by_icao(icao_hex: str) -> dict | None:
@@ -58,10 +75,11 @@ def get_aircraft_by_icao(icao_hex: str) -> dict | None:
     if cached is not None:
         return cached or None  # empty dict cached as a negative result
 
-    response = _get(f"aircraft/{icao_hex}")
+    response, answered = _get(f"aircraft/{icao_hex}")
     aircraft = response.get("aircraft") if response else None
     if not isinstance(aircraft, dict):
-        cache.set(cache_key, {}, _AIRCRAFT_TTL)  # negative cache
+        # Long negative cache only for a real "unknown aircraft" answer.
+        cache.set(cache_key, {}, _AIRCRAFT_TTL if answered else _UNAVAILABLE_TTL)
         return None
 
     photo = aircraft.get("url_photo")
@@ -101,10 +119,10 @@ def get_route_by_callsign(callsign: str) -> dict | None:
     if cached is not None:
         return cached or None
 
-    response = _get(f"callsign/{callsign}")
+    response, answered = _get(f"callsign/{callsign}")
     route = response.get("flightroute") if response else None
     if not isinstance(route, dict):
-        cache.set(cache_key, {}, _ROUTE_TTL)
+        cache.set(cache_key, {}, _ROUTE_TTL if answered else _UNAVAILABLE_TTL)
         return None
 
     origin = route.get("origin")

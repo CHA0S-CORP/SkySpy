@@ -320,6 +320,21 @@ API_THROTTLE_EXTERNAL_LOOKUP=10/minute  # external DB / route lookups (OpenSky/A
 API_THROTTLE_WEATHER=30/minute          # METAR/TAF/PIREP/SIGMET/NEXRAD
 API_THROTTLE_GEODATA=60/minute          # geojson / terrain
 API_THROTTLE_ALERT_WRITE=60/minute      # alert-rule writes (create/update/toggle/bulk/import) — own bucket, NOT the login `auth` scope, so alert CRUD never shares the brute-force login budget (reads fall through to user/anon)
+API_THROTTLE_LLM=20/minute              # LLM-backed endpoints: assistant ask/suggest/stream + NOTAM ai-summary/brief (LLMRateThrottle)
+API_THROTTLE_MOBILE_POSITION=120/minute # mobile + Cannonball position polling (own bucket, not login `auth`)
+# Trusted reverse-proxy count for DRF throttle client-IP (REST_FRAMEWORK["NUM_PROXIES"]).
+# Unset, DRF trusts the client-controlled left-most X-Forwarded-For entry, so rotating
+# the header mints a new throttle bucket per request. 1 = bundled nginx (default); add 1
+# per extra hop (CDN/LB) or every visitor shares the CDN's bucket; 0 = no proxy
+# (REMOTE_ADDR only); empty = legacy trust-the-header.
+NUM_PROXIES=1
+# PUBLIC-MODE WRITES: in AUTH_MODE=public (DEV_MODE=False) FeatureBasedPermission lets
+# anonymous callers READ only. A non-SAFE method needs an authenticated user unless the
+# view opts in with `allow_anonymous_write = True` / `anonymous_write_actions = {...}`
+# (watchlist, favorites, notification channels, mobile + Cannonball location, safety
+# acknowledge, airframe photo fetch) or is in READ_ONLY_POST_VIEWS (assistant). Task
+# results (/tasks/) need auth to read and system.manage to revoke/purge; the global
+# notification config PATCH + test need system.manage.
 
 # Public-deploy hardening (production, DEBUG=False). See docs/20-public-deploy-checklist.md.
 # CSRF_TRUSTED_ORIGINS defaults to CORS_ALLOWED_ORIGINS. HTTPS/HSTS auto-enable when
@@ -385,6 +400,17 @@ EMBEDDING_API_KEY=       # defaults to LLM_API_KEY
 EMBEDDING_MODEL=text-embedding-3-small
 EMBEDDING_DIM=1536
 
+# Self-hosted vLLM server (docker-compose `vllm` service, `gpu` profile). These
+# are container-only knobs (consumed by the compose command, NOT Django settings)
+# and are what the Bayesian tuner in tuning/vllm/ sweeps on a GPU box (DGX Spark):
+# VLLM_MODEL, VLLM_TOOL_PARSER (hermes=Qwen / llama3_json=Llama), VLLM_MAX_MODEL_LEN,
+# VLLM_GPU_MEMORY_UTILIZATION, VLLM_MAX_NUM_SEQS, VLLM_MAX_NUM_BATCHED_TOKENS,
+# VLLM_KV_CACHE_DTYPE (auto|fp8), VLLM_EXTRA_ARGS (flag-style extras: prefix
+# caching / chunked prefill / --quantization), VLLM_PORT. The tuner runs the
+# golden evals (quality) + `vllm bench serve` @1/@N (speed) per trial, maximizes a
+# blended reward via Optuna TPE, and writes tuning/vllm/results/best.env — paste
+# those into .env and `docker compose --profile gpu up -d vllm`. See tuning/vllm/README.md.
+#
 # LLM assistant (LangChain tool-calling agent over analytics/search services,
 # served by an OpenAI-compatible endpoint — vLLM in prod behind the compose
 # `gpu` profile, OpenAI/Ollama in dev). Requires LLM_ENABLED + a tool-calling
@@ -396,10 +422,38 @@ ASSISTANT_MODEL=         # defaults to LLM_MODEL
 # (128k) — the binding constraint is ASSISTANT_TIMEOUT, not context, since each
 # step is a sequential model+tool round-trip. Raise the timeout alongside it.
 ASSISTANT_MAX_STEPS=15
+# Query-time tool retrieval (category routing). The ~53 tools are grouped into 8
+# categories (TOOL_GROUPS); each category has keyword triggers. Instead of binding
+# every tool schema on every request (the schemas dominate input tokens, worst on
+# small compact-mode windows), select_tool_funcs(query) binds only the categories
+# whose keywords hit the query, plus an always-on core (live_traffic_summary,
+# lookup_airframe). It falls back to the FULL toolset when the query matches no
+# category or spans nearly all of them — so routing only ever prunes a clearly-
+# scoped question, never drops a tool a plain query needs. get_tools(query=...)
+# applies it; _build_agent(query) threads the query through. Off in tests
+# (scripted-fake-LLM loops bind everything). See services/assistant/tools.py.
+ASSISTANT_TOOL_RETRIEVAL=True
+# Routing keywords match on WORD BOUNDARIES (\b<kw>(?:s|es)?\b, precompiled) — not
+# naive substring (which mis-fired country->"count", oregon->"reg", misfire->
+# "fire"). A matched category also pulls its chain adjacency (_CATEGORY_ADJACENCY:
+# analytics/search/live-traffic all carry "one aircraft", since most mis-prunes are
+# an answer drilling into a specific tail); always-on core = live_traffic_summary,
+# lookup_airframe, aircraft_dossier.
+# SHADOW MODE: bind the FULL toolset (answers unaffected) but log per query which
+# CALLED tools a live prune would have withheld ("missed") — assistant.routing_shadow
+# logs. Aggregate over real traffic to measure routing recall before trusting the
+# prune; overrides ASSISTANT_TOOL_RETRIEVAL for the bound set. would_route_names()
+# computes the hypothetical prune flag-independently.
+ASSISTANT_TOOL_RETRIEVAL_SHADOW=False
 # Budget cap applied in COMPACT MODE (small context window, see
 # ASSISTANT_CONTEXT_WINDOW): deep tool chains would overflow an 8k window, so the
 # effective budget is min(MAX_STEPS, MAX_STEPS_COMPACT) there.
 ASSISTANT_MAX_STEPS_COMPACT=8
+# ASSISTANT_TIMEOUT is both the per-model-call HTTP timeout AND the wall-clock
+# deadline for the whole run. On expiry the run finishes through the force-final
+# path (one synthesis call, <=30s, no retry) and still returns the steps/sources/
+# photos/maps gathered so far. Sync ask() cannot interrupt a blocking model call,
+# so its worst case is the deadline plus the one call in flight.
 ASSISTANT_TIMEOUT=120
 # Auto-inject a compact live-traffic snapshot into each query so answers are
 # grounded in the current picture without spending a tool call. Disable on

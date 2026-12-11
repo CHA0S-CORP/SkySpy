@@ -132,7 +132,7 @@ class FlightPatternStatsViewSet(viewsets.ViewSet):
                 "routes": routes,
                 "total_routes": len(routes),
                 "time_range_hours": hours,
-                "timestamp": timezone.now().isoformat() + "Z",
+                "timestamp": timezone.now().isoformat().replace("+00:00", "Z"),
             }
         )
 
@@ -172,7 +172,7 @@ class FlightPatternStatsViewSet(viewsets.ViewSet):
                 "night_positions": data["night_positions"],
                 "total_positions": data["total_positions"],
                 "time_range_hours": hours,
-                "timestamp": timezone.now().isoformat() + "Z",
+                "timestamp": timezone.now().isoformat().replace("+00:00", "Z"),
             }
         )
 
@@ -214,7 +214,7 @@ class FlightPatternStatsViewSet(viewsets.ViewSet):
                 "duration_by_type": data,
                 "total_types": len(data),
                 "time_range_hours": hours,
-                "timestamp": timezone.now().isoformat() + "Z",
+                "timestamp": timezone.now().isoformat().replace("+00:00", "Z"),
             }
         )
 
@@ -256,7 +256,7 @@ class FlightPatternStatsViewSet(viewsets.ViewSet):
                 "aircraft_types": data,
                 "total_types": len(data),
                 "time_range_hours": hours,
-                "timestamp": timezone.now().isoformat() + "Z",
+                "timestamp": timezone.now().isoformat().replace("+00:00", "Z"),
             }
         )
 
@@ -356,7 +356,7 @@ class GeographicStatsViewSet(viewsets.ViewSet):
                 "countries": data,
                 "total_countries": len(data),
                 "time_range_hours": hours,
-                "timestamp": timezone.now().isoformat() + "Z",
+                "timestamp": timezone.now().isoformat().replace("+00:00", "Z"),
             }
         )
 
@@ -397,7 +397,7 @@ class GeographicStatsViewSet(viewsets.ViewSet):
                 "operators": data,
                 "total_operators": len(data),
                 "time_range_hours": hours,
-                "timestamp": timezone.now().isoformat() + "Z",
+                "timestamp": timezone.now().isoformat().replace("+00:00", "Z"),
             }
         )
 
@@ -439,7 +439,7 @@ class GeographicStatsViewSet(viewsets.ViewSet):
                 "airports": data,
                 "total_airports": len(data),
                 "time_range_hours": hours,
-                "timestamp": timezone.now().isoformat() + "Z",
+                "timestamp": timezone.now().isoformat().replace("+00:00", "Z"),
             }
         )
 
@@ -473,7 +473,7 @@ class GeographicStatsViewSet(viewsets.ViewSet):
                 "military_breakdown": data,
                 "total_countries": len(data),
                 "time_range_hours": hours,
-                "timestamp": timezone.now().isoformat() + "Z",
+                "timestamp": timezone.now().isoformat().replace("+00:00", "Z"),
             }
         )
 
@@ -513,7 +513,7 @@ class GeographicStatsViewSet(viewsets.ViewSet):
                 "locations": data,
                 "total_locations": len(data),
                 "time_range_hours": hours,
-                "timestamp": timezone.now().isoformat() + "Z",
+                "timestamp": timezone.now().isoformat().replace("+00:00", "Z"),
             }
         )
 
@@ -556,7 +556,7 @@ class GeographicStatsViewSet(viewsets.ViewSet):
                     "top_airport": geo_summary.get("top_airport"),
                 },
                 "time_range_hours": hours,
-                "timestamp": timezone.now().isoformat() + "Z",
+                "timestamp": timezone.now().isoformat().replace("+00:00", "Z"),
             }
         )
 
@@ -620,7 +620,7 @@ class CombinedStatsViewSet(viewsets.ViewSet):
                 "flight_patterns": flight_patterns,
                 "geographic": geographic,
                 "time_range_hours": hours,
-                "timestamp": timezone.now().isoformat() + "Z",
+                "timestamp": timezone.now().isoformat().replace("+00:00", "Z"),
             }
         )
 
@@ -680,6 +680,6 @@ class CombinedStatsViewSet(viewsets.ViewSet):
                     },
                 },
                 "time_range_hours": hours,
-                "timestamp": timezone.now().isoformat() + "Z",
+                "timestamp": timezone.now().isoformat().replace("+00:00", "Z"),
             }
         )

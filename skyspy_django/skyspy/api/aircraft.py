@@ -11,6 +11,7 @@ from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
+from skyspy.api.params import parse_int
 from skyspy.auth.authentication import APIKeyAuthentication, OptionalJWTAuthentication
 from skyspy.auth.permissions import FeatureBasedPermission
 from skyspy.serializers.aircraft import (
@@ -93,11 +94,7 @@ class AircraftViewSet(viewsets.ViewSet):
     @action(detail=False, methods=["get"])
     def top(self, request):
         """Get top aircraft by various categories."""
-        try:
-            limit = int(request.query_params.get("limit", 5))
-            limit = min(limit, 100)  # Cap at 100
-        except (ValueError, TypeError):
-            limit = 5
+        limit = parse_int(request.query_params, "limit", 5, min_value=0, max_value=100)
         aircraft_list = cache.get("current_aircraft", [])
 
         # Filter aircraft with valid data

@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+
+	"github.com/charmbracelet/x/term"
 
 	"github.com/skyspy/skyspy-go/internal/auth"
 	"github.com/skyspy/skyspy-go/internal/config"
@@ -18,18 +22,31 @@ var authCmd = &cobra.Command{
 	Long:  `Manage authentication for the SkySpy server.`,
 }
 
+var (
+	loginUsername      string
+	loginPasswordStdin bool
+)
+
 var loginCmd = &cobra.Command{
 	Use:   "login",
-	Short: "Authenticate with the SkySpy server",
-	Long: `Authenticate with the SkySpy server using OIDC.
+	Short: "Sign in to the SkySpy server with a username and password",
+	Long: `Sign in to the SkySpy server with a local username and password.
 
-This command will open your web browser for authentication.
-After successful login, credentials are stored securely and used
-for subsequent connections.
+The tokens are stored (mode 0600) under ~/.config/skyspy/credentials and are
+refreshed automatically.
+
+The password is read from the terminal without echo, from the
+SKYSPY_PASSWORD environment variable, or from stdin with --password-stdin.
+
+Single sign-on (OIDC) is not available from the CLI: the server's OIDC flow
+only works in a browser session. For SSO-only servers create an API key in
+the web UI and use --api-key (or SKYSPY_API_KEY) instead of logging in.
 
 Examples:
   skyspy login
-  skyspy login --host myserver.com --port 443`,
+  skyspy login --username alice
+  echo "$PASSWORD" | skyspy login --username alice --password-stdin
+  skyspy login --host myserver.com --port 443 --tls`,
 	RunE: runLogin,
 }
 
@@ -61,8 +78,9 @@ func RegisterAuthCommands() {
 	// Add subcommands to auth
 	authCmd.AddCommand(statusCmd)
 
-	// Login and logout can be top-level or under auth
-	// We'll add them as top-level for convenience
+	// Login and logout are registered as top-level commands by SetupCommands.
+	loginCmd.Flags().StringVar(&loginUsername, "username", "", "Username (prompted when omitted)")
+	loginCmd.Flags().BoolVar(&loginPasswordStdin, "password-stdin", false, "Read the password from stdin")
 }
 
 func runLogin(cmd *cobra.Command, args []string) error {
@@ -73,17 +91,12 @@ func runLogin(cmd *cobra.Command, args []string) error {
 	}
 
 	// Apply command line overrides
-	if host != "" {
-		cfg.Connection.Host = host
-	}
-	if port != 0 {
-		cfg.Connection.Port = port
-	}
+	applyConnectionFlags(cmd, cfg)
 
-	fmt.Printf("🔐 Connecting to %s:%d...\n", cfg.Connection.Host, cfg.Connection.Port)
+	fmt.Printf("🔐 Connecting to %s...\n", serverURL(cfg))
 
 	// Create auth manager
-	authMgr, err := auth.NewManager(cfg.Connection.Host, cfg.Connection.Port)
+	authMgr, err := auth.NewManagerWithTLS(cfg.Connection.Host, cfg.Connection.Port, cfg.Connection.TLS)
 	if err != nil {
 		return fmt.Errorf("failed to initialize auth: %w", err)
 	}
@@ -94,11 +107,6 @@ func runLogin(cmd *cobra.Command, args []string) error {
 	if !authMgr.RequiresAuth() {
 		fmt.Println("✓ Server does not require authentication (public mode)")
 		return nil
-	}
-
-	// Check available auth methods
-	if !authCfg.OIDCEnabled && !authCfg.LocalAuthEnabled {
-		return fmt.Errorf("no supported authentication method available on server")
 	}
 
 	// Check if already authenticated
@@ -113,13 +121,19 @@ func runLogin(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	// Show auth method
-	if authCfg.OIDCEnabled {
-		providerName := authCfg.OIDCProviderName
-		if providerName == "" {
-			providerName = "OIDC"
+	// Pick the login method. Fail fast with guidance when the server has
+	// nothing the CLI can use - never wait on a browser flow that can't
+	// complete.
+	if !authCfg.LocalAuthEnabled {
+		if authCfg.OIDCEnabled {
+			fmt.Printf("✗ This server signs in through %s (single sign-on), which the CLI cannot use.\n",
+				providerLabel(authCfg.OIDCProviderName))
+			fmt.Println("  Create an API key in the web UI, then run:")
+			fmt.Println("    skyspy --api-key sk_...        (or export SKYSPY_API_KEY=sk_...)")
+			return fmt.Errorf("authentication failed: %w", auth.ErrOIDCLoginUnsupported)
 		}
-		fmt.Printf("📡 Starting authentication with %s...\n", providerName)
+		return fmt.Errorf("no supported authentication method available on server " +
+			"(use --api-key or SKYSPY_API_KEY if you have an API key)")
 	}
 
 	// Set up context with signal handling
@@ -128,25 +142,78 @@ func runLogin(cmd *cobra.Command, args []string) error {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 	go func() {
-		<-sigCh
-		fmt.Println("\n⚠ Authentication canceled")
-		cancel()
+		select {
+		case <-sigCh:
+			fmt.Println("\n⚠ Authentication canceled")
+			cancel()
+		case <-ctx.Done():
+		}
 	}()
 
-	// Perform login
-	if err := authMgr.Login(ctx); err != nil {
+	username, password, err := readCredentials(os.Stdin)
+	if err != nil {
 		return fmt.Errorf("authentication failed: %w", err)
 	}
 
-	username := authMgr.GetUsername()
-	if username != "" {
-		fmt.Printf("✅ Successfully authenticated as %s\n", username)
-	} else {
-		fmt.Println("✅ Successfully authenticated!")
+	// Perform login
+	if err := authMgr.LoginWithPassword(ctx, username, password); err != nil {
+		return fmt.Errorf("authentication failed: %w", err)
 	}
 
+	fmt.Printf("✅ Successfully authenticated as %s\n", authMgr.GetUsername())
 	return nil
+}
+
+// readCredentials gathers the username and password for local login without
+// ever echoing or logging the password. Sources, in order: --username flag /
+// prompt for the username; SKYSPY_PASSWORD, --password-stdin, or a no-echo
+// terminal prompt for the password.
+func readCredentials(stdin *os.File) (username, password string, err error) {
+	reader := bufio.NewReader(stdin)
+	interactive := term.IsTerminal(stdin.Fd())
+
+	username = strings.TrimSpace(loginUsername)
+	if username == "" {
+		if !interactive {
+			return "", "", fmt.Errorf("--username is required when not running in a terminal")
+		}
+		fmt.Print("Username: ")
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil && line == "" {
+			return "", "", fmt.Errorf("could not read username: %w", readErr)
+		}
+		username = strings.TrimSpace(line)
+	}
+	if username == "" {
+		return "", "", auth.ErrPasswordRequired
+	}
+
+	switch {
+	case loginPasswordStdin:
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil && line == "" {
+			return "", "", fmt.Errorf("could not read password from stdin: %w", readErr)
+		}
+		password = strings.TrimRight(line, "\r\n")
+	case os.Getenv("SKYSPY_PASSWORD") != "":
+		password = os.Getenv("SKYSPY_PASSWORD")
+	case interactive:
+		fmt.Print("Password: ")
+		raw, readErr := term.ReadPassword(stdin.Fd())
+		fmt.Println()
+		if readErr != nil {
+			return "", "", fmt.Errorf("could not read password: %w", readErr)
+		}
+		password = string(raw)
+	default:
+		return "", "", fmt.Errorf("no password supplied: use --password-stdin or SKYSPY_PASSWORD when not running in a terminal")
+	}
+	if password == "" {
+		return "", "", auth.ErrPasswordRequired
+	}
+	return username, password, nil
 }
 
 func runLogout(cmd *cobra.Command, args []string) error {
@@ -157,15 +224,10 @@ func runLogout(cmd *cobra.Command, args []string) error {
 	}
 
 	// Apply command line overrides
-	if host != "" {
-		cfg.Connection.Host = host
-	}
-	if port != 0 {
-		cfg.Connection.Port = port
-	}
+	applyConnectionFlags(cmd, cfg)
 
 	// Create auth manager
-	authMgr, err := auth.NewManager(cfg.Connection.Host, cfg.Connection.Port)
+	authMgr, err := newAuthManager(cfg)
 	if err != nil {
 		return fmt.Errorf("failed to initialize auth: %w", err)
 	}
@@ -193,18 +255,13 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	}
 
 	// Apply command line overrides
-	if host != "" {
-		cfg.Connection.Host = host
-	}
-	if port != 0 {
-		cfg.Connection.Port = port
-	}
+	applyConnectionFlags(cmd, cfg)
 
 	fmt.Printf("Server: %s:%d\n", cfg.Connection.Host, cfg.Connection.Port)
 	fmt.Println()
 
 	// Create auth manager
-	authMgr, err := auth.NewManager(cfg.Connection.Host, cfg.Connection.Port)
+	authMgr, err := newAuthManager(cfg)
 	if err != nil {
 		fmt.Printf("Status: ⚠ Cannot connect to server\n")
 		fmt.Printf("Error: %v\n", err)
@@ -236,7 +293,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 
 	switch authType {
 	case "oidc":
-		fmt.Printf("  Status: ✓ Authenticated\n")
+		fmt.Printf("  Status: ✓ Authenticated (stored login)\n")
 		if username := info["username"]; username != nil && username != "" {
 			fmt.Printf("  User: %s\n", username)
 		}
@@ -257,7 +314,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	default:
 		fmt.Printf("  Status: ✗ Not authenticated\n")
 		if authEnabled, ok := info["auth_enabled"].(bool); ok && authEnabled {
-			fmt.Printf("\n  Run 'skyspy login' to authenticate\n")
+			fmt.Printf("\n  Use --api-key <key> (or SKYSPY_API_KEY), or run 'skyspy login' for username/password\n")
 		}
 	}
 

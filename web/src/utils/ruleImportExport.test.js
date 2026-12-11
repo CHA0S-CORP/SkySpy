@@ -473,7 +473,7 @@ describe('parseImportFile', () => {
 });
 
 describe('convertToApiFormat', () => {
-  it('should convert rule to API format', () => {
+  it('should convert rule to the alert-rule-create params', () => {
     const rule = {
       name: '  Test Rule  ',
       description: 'A test',
@@ -488,31 +488,84 @@ describe('convertToApiFormat', () => {
     expect(result.name).toBe('Test Rule'); // Trimmed
     expect(result.description).toBe('A test');
     expect(result.enabled).toBe(true);
-    expect(result.severity).toBe('warning');
     expect(result.priority).toBe('warning');
-    expect(result.cooldown).toBe(600); // 10 minutes in seconds
+    // The server reads cooldown_minutes; a `cooldown` in seconds was ignored.
+    expect(result.cooldown_minutes).toBe(10);
+    expect(result.cooldown).toBeUndefined();
   });
 
-  it('should default operator to equals', () => {
-    const rule = {
+  it('wraps a legacy flat condition array in the grouped shape the server evaluates', () => {
+    const result = convertToApiFormat({
       name: 'Test',
       conditions: [{ type: 'callsign', value: 'TEST' }],
+    });
+
+    expect(result.conditions).toEqual({
+      logic: 'AND',
+      groups: [{ logic: 'AND', conditions: [{ type: 'callsign', operator: 'eq', value: 'TEST' }] }],
+    });
+  });
+
+  it('maps legacy operator names to backend operators', () => {
+    const result = convertToApiFormat({
+      name: 'Test',
+      conditions: [
+        { type: 'callsign', operator: 'equals', value: 'A' },
+        { type: 'callsign', operator: 'starts_with', value: 'B' },
+        { type: 'callsign', operator: 'contains', value: 'C' },
+      ],
+    });
+
+    expect(result.conditions.groups[0].conditions.map((c) => c.operator)).toEqual([
+      'eq',
+      'startswith',
+      'contains',
+    ]);
+  });
+
+  it('maps legacy threshold types to a backend type + operator', () => {
+    const result = convertToApiFormat({
+      name: 'Test',
+      conditions: [
+        { type: 'altitude_below', value: 1000 },
+        { type: 'speed_above', value: 400 },
+        { type: 'distance_within', value: 5 },
+        { type: 'hex', value: 'A12345' },
+      ],
+    });
+
+    expect(result.conditions.groups[0].conditions).toEqual([
+      { type: 'altitude', operator: 'lt', value: '1000' },
+      { type: 'speed', operator: 'gt', value: '400' },
+      { type: 'distance', operator: 'lt', value: '5' },
+      { type: 'icao', operator: 'eq', value: 'A12345' },
+    ]);
+  });
+
+  it('passes an exported grouped conditions object through with its structure', () => {
+    const conditions = {
+      logic: 'OR',
+      groups: [
+        {
+          logic: 'AND',
+          conditions: [{ type: 'squawk', operator: 'regex', value: '^(7500|7700)$' }],
+        },
+        { logic: 'OR', conditions: [{ type: 'altitude', operator: 'le', value: '500' }] },
+      ],
     };
 
-    const result = convertToApiFormat(rule);
+    const result = convertToApiFormat({ name: 'Grouped', conditions });
 
-    expect(result.conditions[0].operator).toBe('equals');
+    expect(result.conditions).toEqual(conditions);
   });
 
   it('should default cooldown to 5 minutes', () => {
-    const rule = {
+    const result = convertToApiFormat({
       name: 'Test',
       conditions: [{ type: 'callsign', value: 'TEST' }],
-    };
+    });
 
-    const result = convertToApiFormat(rule);
-
-    expect(result.cooldown).toBe(300); // 5 minutes in seconds
+    expect(result.cooldown_minutes).toBe(5);
   });
 
   it('should default enabled to true', () => {
@@ -526,15 +579,48 @@ describe('convertToApiFormat', () => {
     expect(result.enabled).toBe(true);
   });
 
-  it('should handle null condition value', () => {
-    const rule = {
+  it('gives a boolean condition with no value an explicit true', () => {
+    const result = convertToApiFormat({
       name: 'Test',
       conditions: [{ type: 'military', value: null }],
-    };
+    });
 
-    const result = convertToApiFormat(rule);
+    expect(result.conditions.groups[0].conditions[0]).toEqual({
+      type: 'military',
+      operator: 'eq',
+      value: 'true',
+    });
+  });
+});
 
-    expect(result.conditions[0].value).toBe('');
+describe('validateImportedRules — grouped conditions', () => {
+  const grouped = (conditions) => ({
+    rules: [{ name: 'Grouped rule', priority: 'info', conditions }],
+  });
+
+  it('accepts the grouped object this app exports', () => {
+    const result = validateImportedRules(
+      grouped({
+        logic: 'AND',
+        groups: [{ logic: 'AND', conditions: [{ type: 'icao', operator: 'eq', value: 'A1' }] }],
+      })
+    );
+    expect(result.errors).toEqual([]);
+    expect(result.valid).toBe(true);
+  });
+
+  it('rejects a grouped object with no conditions', () => {
+    const result = validateImportedRules(grouped({ logic: 'AND', groups: [{ conditions: [] }] }));
+    expect(result.valid).toBe(false);
+  });
+
+  it('rejects a blank value inside a group', () => {
+    const result = validateImportedRules(
+      grouped({
+        groups: [{ conditions: [{ type: 'callsign', operator: 'contains', value: ' ' }] }],
+      })
+    );
+    expect(result.valid).toBe(false);
   });
 });
 

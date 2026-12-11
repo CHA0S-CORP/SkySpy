@@ -2,6 +2,8 @@ import React, { useRef, useEffect, useCallback, useState } from 'react';
 import L from 'leaflet';
 import { Target } from 'lucide-react';
 import { aircraftArrowIcon } from '../../utils/mapMarkerIcon';
+import { escapeHtml } from '../../lib/sanitize';
+import { safetyEventCenter } from './normalizeSafetyEvent';
 
 /**
  * Event Map Visualization Component
@@ -41,7 +43,9 @@ export function EventMapVisualization({ event, trackData, replayPosition, onMapR
       const map = mapRef.current;
       if (!map || !event) return;
 
-      const icaos = [event.icao, event.icao_2].filter(Boolean);
+      const icaos = [event.icao ?? event.icao_hex, event.icao_2 ?? event.icao_hex_2].filter(
+        Boolean
+      );
       const colors = ['#00ff88', '#44aaff'];
 
       icaos.forEach((icao, i) => {
@@ -83,11 +87,12 @@ export function EventMapVisualization({ event, trackData, replayPosition, onMapR
         // Create new marker
         const icon = createAircraftIcon(pos.track, colors[i]);
         const marker = L.marker([pos.lat, pos.lon], { icon }).addTo(map);
+        // Callsigns are broadcast by the aircraft (untrusted) — escape them.
         marker.bindPopup(`
-        <b>${pos.callsign || icao}</b><br>
-        Alt: ${pos.altitude?.toLocaleString() || '--'} ft<br>
-        Speed: ${pos.gs?.toFixed(0) || '--'} kts<br>
-        VS: ${pos.vr > 0 ? '+' : ''}${pos.vr || 0} fpm
+        <b>${escapeHtml(pos.callsign || icao)}</b><br>
+        Alt: ${escapeHtml(pos.altitude?.toLocaleString() || '--')} ft<br>
+        Speed: ${pos.gs != null && Number.isFinite(Number(pos.gs)) ? Number(pos.gs).toFixed(0) : '--'} kts<br>
+        VS: ${pos.vr > 0 ? '+' : ''}${escapeHtml(pos.vr || 0)} fpm
       `);
 
         replayMarkersRef.current[markerId] = marker;
@@ -98,17 +103,7 @@ export function EventMapVisualization({ event, trackData, replayPosition, onMapR
 
   // Event center from the best available position (details → both snapshots →
   // either snapshot). Returns null when nothing is geolocated.
-  const eventCenter = useCallback(() => {
-    if (!event) return null;
-    const s1 = event.aircraft_snapshot;
-    const s2 = event.aircraft_snapshot_2;
-    if (event.details?.lat && event.details?.lon) return [event.details.lat, event.details.lon];
-    if (s1?.lat && s1?.lon && s2?.lat && s2?.lon)
-      return [(s1.lat + s2.lat) / 2, (s1.lon + s2.lon) / 2];
-    if (s1?.lat && s1?.lon) return [s1.lat, s1.lon];
-    if (s2?.lat && s2?.lon) return [s2.lat, s2.lon];
-    return null;
-  }, [event]);
+  const eventCenter = useCallback(() => safetyEventCenter(event), [event]);
 
   // Init the Leaflet map once the container is mounted and the event has a
   // position. Kept minimal — content (markers/tracks) is drawn in a separate
@@ -173,7 +168,7 @@ export function EventMapVisualization({ event, trackData, replayPosition, onMapR
     });
     const eventMarker = L.marker(center, { icon: eventIcon }).addTo(map);
     eventMarker.bindPopup(
-      `<b>Event Location</b><br>${event.event_type?.replace(/_/g, ' ')}<br>${
+      `<b>Event Location</b><br>${escapeHtml(String(event.event_type ?? '').replace(/_/g, ' '))}<br>${
         event.timestamp ? new Date(event.timestamp).toLocaleString() : ''
       }`
     );
@@ -182,7 +177,9 @@ export function EventMapVisualization({ event, trackData, replayPosition, onMapR
     // Faint background tracks
     staticTracksRef.current.forEach((l) => map.removeLayer(l));
     staticTracksRef.current = [];
-    const icaos = [event.icao, event.icao_hex, event.icao_2].filter(Boolean);
+    const icaos = [
+      ...new Set([event.icao, event.icao_hex, event.icao_2, event.icao_hex_2].filter(Boolean)),
+    ];
     const colors = ['#00ff88', '#44aaff'];
     icaos.forEach((icao, i) => {
       const track = trackData[icao];
@@ -207,8 +204,8 @@ export function EventMapVisualization({ event, trackData, replayPosition, onMapR
     const s1 = event.aircraft_snapshot;
     const s2 = event.aircraft_snapshot_2;
     const pts = [];
-    if (s1?.lat && s1?.lon) pts.push([s1.lat, s1.lon]);
-    if (s2?.lat && s2?.lon) pts.push([s2.lat, s2.lon]);
+    if (s1?.lat != null && s1?.lon != null) pts.push([s1.lat, s1.lon]);
+    if (s2?.lat != null && s2?.lon != null) pts.push([s2.lat, s2.lon]);
     staticTracksRef.current.forEach((l) => l.getLatLngs().forEach((ll) => pts.push(ll)));
     if (pts.length > 1) {
       map.fitBounds(L.latLngBounds(pts).pad(0.3));

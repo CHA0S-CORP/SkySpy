@@ -708,7 +708,10 @@ class StreamAircraftIntegrationTest(TestCase):
 
         broadcast_calls = []
 
-        def broadcast_side_effect(batch):
+        # Accept full_snapshot=...: stream_tcp passes it, and a signature without
+        # it raised TypeError on every batch, sending the task round its
+        # reconnect loop with real backoff sleeps (the "hanging" test).
+        def broadcast_side_effect(batch, **_kwargs):
             broadcast_calls.append(batch)
             if len(broadcast_calls) >= 1:
                 raise KeyboardInterrupt("Test exit")
@@ -1347,3 +1350,415 @@ def test_flush_failure_requeues_ahead_of_newer_rows():
         assert hexes == ["AAAAAA", "BBBBBB", "CCCCCC"]
     finally:
         reset_stream_state()
+
+
+# ============================================================================
+# Regression tests - real-time path audit fixes
+# ============================================================================
+
+
+def _reset_all_stream_state():
+    import skyspy.tasks.aircraft_stream as stream_module
+
+    reset_stream_state()
+    with stream_module._aircraft_last_updated_lock:
+        stream_module._aircraft_last_updated.clear()
+    stream_module._previous_icaos = set()
+    stream_module._last_db_recycle = 0.0
+
+
+def test_normalize_keeps_zero_vertical_rate_and_altitude():
+    """0 is a real value: level flight (baro_rate 0) / sea level (alt_baro 0)
+    must not be replaced by the geometric figures."""
+    ac = normalize_aircraft_fast(
+        {"hex": "a1", "alt_baro": 0, "alt_geom": 175, "baro_rate": 0, "geom_rate": -64}, 47.5, -122.0
+    )
+    assert ac["alt"] == 0
+    assert ac["vr"] == 0
+
+    # Fallback still applies when the barometric value is genuinely absent.
+    ac = normalize_aircraft_fast({"hex": "a2", "alt_geom": 175, "geom_rate": -64}, 47.5, -122.0)
+    assert ac["alt"] == 175
+    assert ac["vr"] == -64
+
+    # "ground" stays on the wire as-is.
+    ac = normalize_aircraft_fast({"hex": "a3", "alt_baro": "ground", "alt_geom": 20}, 47.5, -122.0)
+    assert ac["alt"] == "ground"
+
+
+def test_stale_scan_tolerates_null_seen():
+    """A record with "seen": null must not crash the stale scan (None > 60)."""
+    _reset_all_stream_state()
+    try:
+        with patch("skyspy.tasks.aircraft_stream.sync_emit"):
+            update_state_and_broadcast([{"hex": "AAA111", "lat": 1.0, "lon": 1.0, "seen": None}], full_snapshot=False)
+            # AAA111 is now in state but not in this batch -> scanned.
+            update_state_and_broadcast([{"hex": "BBB222", "lat": 2.0, "lon": 2.0, "seen": 0}], full_snapshot=False)
+        with _aircraft_state_lock:
+            assert set(_aircraft_state) == {"AAA111", "BBB222"}
+    finally:
+        _reset_all_stream_state()
+
+
+def test_partial_batch_stale_prune_forgets_previous_icao():
+    """An aircraft pruned as stale in partial (SSE/TCP) mode must leave
+    _previous_icaos, so it is announced as new again when it returns."""
+    import skyspy.tasks.aircraft_stream as stream_module
+
+    _reset_all_stream_state()
+    try:
+        with patch("skyspy.tasks.aircraft_stream.sync_emit"):
+            update_state_and_broadcast([{"hex": "OLD001", "lat": 1.0, "lon": 1.0, "seen": 120}], full_snapshot=False)
+            assert "OLD001" in stream_module._previous_icaos
+            # Next slice does not contain OLD001 (seen > 60) -> pruned.
+            update_state_and_broadcast([{"hex": "NEW002", "lat": 2.0, "lon": 2.0, "seen": 1}], full_snapshot=False)
+
+        assert "OLD001" not in stream_module._previous_icaos
+        assert "NEW002" in stream_module._previous_icaos
+        with _aircraft_state_lock:
+            assert "OLD001" not in _aircraft_state
+
+        with (
+            patch("skyspy.tasks.aircraft_stream.broadcast_new_aircraft") as mock_new,
+            patch("skyspy.tasks.aircraft_stream.sync_emit"),
+        ):
+            update_state_and_broadcast([{"hex": "OLD001", "lat": 1.0, "lon": 1.0, "seen": 1}], full_snapshot=False)
+        assert [ac["hex"] for ac in mock_new.call_args[0][0]] == ["OLD001"]
+    finally:
+        _reset_all_stream_state()
+
+
+def test_adsblol_round_robin_is_not_treated_as_full_snapshot():
+    """Each community source has different coverage, so one source's poll must
+    not be diffed as the complete set (aircraft would flap add/remove)."""
+    from skyspy.tasks.aircraft_stream import stream_adsblol
+
+    response = MagicMock()
+    response.status_code = 200
+    response.json.return_value = {"ac": [{"hex": "abc123", "lat": 34.0, "lon": -118.0, "seen": 1}]}
+
+    calls = []
+
+    def fake_update(batch, **kwargs):
+        calls.append(kwargs)
+        raise KeyboardInterrupt("stop loop")
+
+    with (
+        override_settings(AIRCRAFT_STREAM_FREE_SOURCES="adsb.lol,adsb.fi,airplanes.live"),
+        patch("skyspy.tasks.aircraft_stream.requests.get", return_value=response),
+        patch("skyspy.tasks.aircraft_stream.update_state_and_broadcast", side_effect=fake_update),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        stream_adsblol(34.0, -118.0, 2.0, 250)
+
+    assert calls == [{"full_snapshot": False}]
+    cache.clear()
+
+
+def test_adsblol_single_source_keeps_full_snapshot():
+    from skyspy.tasks.aircraft_stream import stream_adsblol
+
+    response = MagicMock()
+    response.status_code = 200
+    response.json.return_value = {"ac": [{"hex": "abc123", "lat": 34.0, "lon": -118.0}]}
+    calls = []
+
+    def fake_update(batch, **kwargs):
+        calls.append(kwargs)
+        raise KeyboardInterrupt("stop loop")
+
+    with (
+        override_settings(AIRCRAFT_STREAM_FREE_SOURCES="adsb.lol"),
+        patch("skyspy.tasks.aircraft_stream.requests.get", return_value=response),
+        patch("skyspy.tasks.aircraft_stream.update_state_and_broadcast", side_effect=fake_update),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        stream_adsblol(34.0, -118.0, 2.0, 250)
+
+    assert calls == [{"full_snapshot": True}]
+    cache.clear()
+
+
+def test_sse_accepts_top_level_list_and_null_aircraft():
+    """A bare JSON array (and "aircraft": null) must be parsed, not crash."""
+    from skyspy.tasks.aircraft_stream import stream_sse
+
+    response = MagicMock()
+    response.iter_lines.return_value = iter(
+        [
+            'data: [{"hex": "abc123", "lat": 34.0, "lon": -118.0}]',
+            "",
+            'data: {"aircraft": null}',
+            "",
+            'data: {"aircraft": [{"hex": "def456", "lat": 35.0, "lon": -117.0}]}',
+            "",
+        ]
+    )
+    batches = []
+
+    with (
+        patch("skyspy.tasks.aircraft_stream.requests.get", return_value=response),
+        patch(
+            "skyspy.tasks.aircraft_stream.update_state_and_broadcast",
+            side_effect=lambda batch, **kw: batches.append([ac["hex"] for ac in batch]),
+        ),
+        patch("skyspy.tasks.aircraft_stream.sync_cache_state"),
+    ):
+        # batch_ms=0 -> flush after every line
+        stream_sse("http://feeder/v2/sse", 34.0, -118.0, 0)
+
+    assert [h for batch in batches for h in batch] == ["ABC123", "DEF456"]
+    # The streamed response is always released.
+    response.close.assert_called_once()
+    cache.clear()
+
+
+@pytest.mark.django_db
+def test_auto_mode_backs_off_after_switching_transport():
+    """Both transports refusing must not spin: every switch is followed by the
+    backoff sleep, and the transport alternates on each failure."""
+    import requests as requests_lib
+
+    sleeps = []
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) >= 3:
+            raise KeyboardInterrupt("stop loop")
+
+    with (
+        override_settings(
+            AIRCRAFT_STREAM_ENABLED=True,
+            AIRCRAFT_STREAM_MODE="auto",
+            AIRCRAFT_STREAM_HOST="feeder",
+            AIRCRAFT_STREAM_PORT=30047,
+            AIRCRAFT_STREAM_RECONNECT_DELAY=5,
+            AIRCRAFT_STREAM_BATCH_MS=100,
+            FEEDER_LAT=47.5,
+            FEEDER_LON=-122.0,
+        ),
+        patch(
+            "skyspy.tasks.aircraft_stream.stream_sse", side_effect=requests_lib.exceptions.ConnectionError("refused")
+        ) as mock_sse,
+        patch("skyspy.tasks.aircraft_stream.stream_tcp", side_effect=ConnectionRefusedError("refused")) as mock_tcp,
+        patch("skyspy.tasks.aircraft_stream.time.sleep", side_effect=fake_sleep),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        stream_aircraft()
+
+    # SSE -> sleep -> TCP -> sleep -> SSE -> sleep: one sleep per attempt.
+    assert mock_sse.call_count == 2
+    assert mock_tcp.call_count == 1
+    assert len(sleeps) == 3
+    # Backoff grows with repeated connection failures (5, 10, 20), never 0.
+    assert sleeps == [5, 10, 20]
+    cache.clear()
+
+
+def test_full_update_is_chunked_below_frame_budget():
+    """A dense feed's full update is split into several "full" frames (the
+    client merges them); `count` stays the total."""
+    import skyspy.tasks.aircraft_stream as stream_module
+
+    total = stream_module.BROADCAST_CHUNK_AIRCRAFT * 2 + 10
+    aircraft = [{"hex": f"{i:06X}", "lat": 1.0, "lon": 1.0} for i in range(total)]
+    delta = {"full_update": True, "aircraft": aircraft, "added": [], "updated": [], "removed": []}
+
+    with patch("skyspy.tasks.aircraft_stream.sync_emit") as mock_emit:
+        broadcast_aircraft_delta(delta, "2026-01-01T00:00:00Z")
+
+    payloads = [call[0][1] for call in mock_emit.call_args_list]
+    assert len(payloads) == 3
+    assert all(p["type"] == "full" and p["count"] == total for p in payloads)
+    assert all(len(p["aircraft"]) <= stream_module.BROADCAST_CHUNK_AIRCRAFT for p in payloads)
+    assert [ac["hex"] for p in payloads for ac in p["aircraft"]] == [ac["hex"] for ac in aircraft]
+
+
+def test_delta_update_chunks_added_and_sends_removed_once():
+    import skyspy.tasks.aircraft_stream as stream_module
+
+    added = [{"hex": f"{i:06X}"} for i in range(stream_module.BROADCAST_CHUNK_AIRCRAFT + 5)]
+    delta = {"full_update": False, "aircraft": [], "added": added, "updated": [{"hex": "X", "gs": 1}], "removed": ["Z"]}
+
+    with patch("skyspy.tasks.aircraft_stream.sync_emit") as mock_emit:
+        broadcast_aircraft_delta(delta, "2026-01-01T00:00:00Z")
+
+    payloads = [call[0][1] for call in mock_emit.call_args_list]
+    assert len(payloads) == 2
+    assert all(p["type"] == "delta" for p in payloads)
+    assert sum(len(p["added"]) for p in payloads) == len(added)
+    assert [p["removed"] for p in payloads] == [["Z"], []]
+    assert [p["updated"] for p in payloads] == [[{"hex": "X", "gs": 1}], []]
+
+
+def test_empty_delta_still_emits_one_frame():
+    delta = {"full_update": False, "aircraft": [], "added": [], "updated": [], "removed": []}
+    with patch("skyspy.tasks.aircraft_stream.sync_emit") as mock_emit:
+        broadcast_aircraft_delta(delta, "2026-01-01T00:00:00Z")
+    mock_emit.assert_called_once()
+
+
+def test_ghost_flip_on_unchanged_dict_is_detected():
+    """annotate_ghosts mutates the live dict in place; the delta baseline must
+    be a copy or the flip compares equal to itself and is never sent."""
+    _reset_all_stream_state()
+    try:
+        ac = {"hex": "~ABC12", "lat": 1.0, "lon": 1.0, "ghost": False}
+        other = [{"hex": f"{i:06X}", "lat": 2.0, "lon": 2.0, "ghost": False} for i in range(5)]
+        compute_aircraft_delta([ac, *other])
+
+        ac["ghost"] = True  # same object, mutated in place (as annotate_ghosts does)
+        delta = compute_aircraft_delta([ac, *other])
+
+        assert delta["full_update"] is False
+        assert delta["updated"] == [{"hex": "~ABC12", "ghost": True}]
+    finally:
+        _reset_all_stream_state()
+
+
+@pytest.mark.django_db
+def test_flush_with_empty_buffer_still_prunes_live_positions():
+    """When the feed stops the buffer is empty - stale live positions must
+    still expire instead of freezing on the cluster map."""
+    from datetime import timedelta
+
+    from django.contrib.gis.geos import Point
+    from django.utils import timezone
+
+    from skyspy.models import LiveAircraftPosition
+
+    _reset_all_stream_state()
+    LiveAircraftPosition.objects.all().delete()
+    stale = LiveAircraftPosition.objects.create(icao_hex="STALE1", geom=Point(-118.0, 34.0, srid=4326))
+    LiveAircraftPosition.objects.create(icao_hex="FRESH1", geom=Point(-118.1, 34.1, srid=4326))
+    LiveAircraftPosition.objects.filter(pk=stale.pk).update(updated_at=timezone.now() - timedelta(seconds=10_000))
+
+    flush_stream_to_database()
+
+    assert set(LiveAircraftPosition.objects.values_list("icao_hex", flat=True)) == {"FRESH1"}
+
+
+@pytest.mark.django_db
+def test_flush_clips_and_coerces_feed_values():
+    """One over-long / non-numeric field must not poison the whole batch."""
+    import skyspy.tasks.aircraft_stream as stream_module
+    from skyspy.models import AircraftSighting, LiveAircraftPosition
+
+    _reset_all_stream_state()
+    AircraftSighting.objects.filter(icao_hex__in=["ABC123", "DEF456"]).delete()
+    try:
+        with stream_module._db_buffer_lock:
+            stream_module._db_write_buffer.append(
+                {
+                    "hex": "abc123",
+                    "flight": "WAYTOOLONGCALLSIGN",
+                    "squawk": "12345",
+                    "category": "A3XXX",
+                    "lat": 34.0,
+                    "lon": -118.0,
+                    "alt_baro": "ground",
+                    "alt_geom": 125,
+                    "gs": "fast",
+                    "baro_rate": 0,
+                    "geom_rate": -64,
+                }
+            )
+            stream_module._db_write_buffer.append({"hex": "def456", "lat": 35.0, "lon": -117.0, "alt_baro": 0})
+
+        flush_stream_to_database()
+
+        row = AircraftSighting.objects.get(icao_hex="ABC123")
+        assert row.callsign == "WAYTOOLONG"
+        assert row.squawk == "1234"
+        assert row.category == "A3XX"
+        assert row.altitude_baro == 0
+        assert row.ground_speed is None
+        assert row.vertical_rate == 0  # not the geometric -64
+        assert AircraftSighting.objects.filter(icao_hex="DEF456").exists()
+        # Buffer drained (nothing requeued) and live rows written.
+        with stream_module._db_buffer_lock:
+            assert len(stream_module._db_write_buffer) == 0
+        live = LiveAircraftPosition.objects.get(icao_hex="ABC123")
+        assert live.altitude == 0  # "ground" -> 0, not alt_geom
+        assert live.callsign == "WAYTOOLONG"
+    finally:
+        _reset_all_stream_state()
+
+
+def test_requeue_overflow_is_counted():
+    """Rows discarded when a failed batch is requeued into a full deque are
+    reported via _db_buffer_dropped, not lost silently."""
+    import skyspy.tasks.aircraft_stream as stream_module
+
+    _reset_all_stream_state()
+    cap = stream_module._db_write_buffer.maxlen
+    try:
+        with stream_module._db_buffer_lock:
+            stream_module._db_buffer_dropped = 0
+            stream_module._db_write_buffer.append({"hex": "AAA001", "lat": 1.0, "lon": 1.0})
+
+        def fail_after_refill(*args, **kwargs):
+            # Simulate the hot path refilling the buffer during the failed flush.
+            with stream_module._db_buffer_lock:
+                stream_module._db_write_buffer.extend({"hex": "FILL", "lat": 1.0, "lon": 1.0} for _ in range(cap))
+            raise RuntimeError("db down")
+
+        with patch("django.db.transaction.atomic", side_effect=fail_after_refill):
+            flush_stream_to_database()
+
+        with stream_module._db_buffer_lock:
+            assert stream_module._db_buffer_dropped == 1
+            assert len(stream_module._db_write_buffer) == cap
+            assert stream_module._db_write_buffer[0]["hex"] == "AAA001"
+    finally:
+        with stream_module._db_buffer_lock:
+            stream_module._db_buffer_dropped = 0
+        _reset_all_stream_state()
+
+
+@pytest.mark.django_db
+def test_recycle_db_connections_skips_open_transaction():
+    """The periodic recycle must never close a connection mid-transaction."""
+    from django.db import connection, transaction
+
+    import skyspy.tasks.aircraft_stream as stream_module
+
+    stream_module._last_db_recycle = 0.0
+    with transaction.atomic(), patch.object(connection, "close_if_unusable_or_obsolete") as mock_close:
+        stream_module._recycle_db_connections(force=True)
+        mock_close.assert_not_called()
+
+
+def test_recycle_db_connections_is_throttled():
+    import skyspy.tasks.aircraft_stream as stream_module
+
+    fake_conn = MagicMock()
+    fake_conn.in_atomic_block = False
+    stream_module._last_db_recycle = 0.0
+    with patch("django.db.connections.all", return_value=[fake_conn]):
+        stream_module._recycle_db_connections(force=True)
+        stream_module._recycle_db_connections()  # within the interval -> skipped
+    fake_conn.close_if_unusable_or_obsolete.assert_called_once()
+    stream_module._last_db_recycle = 0.0
+
+
+@pytest.mark.django_db
+def test_polling_mode_feeds_live_positions_from_cache():
+    """Without the stream nothing populated live_aircraft_positions, so the
+    zoomed-out cluster map was always empty in polling deployments."""
+    from skyspy.models import LiveAircraftPosition
+    from skyspy.tasks.aircraft import _refresh_live_positions_from_cache
+
+    LiveAircraftPosition.objects.all().delete()
+    cache.delete("aircraft_stream_active")
+    with override_settings(AIRCRAFT_STREAM_ENABLED=False):
+        _refresh_live_positions_from_cache([{"hex": "abc123", "lat": 34.0, "lon": -118.0, "alt_baro": 5000}])
+    assert list(LiveAircraftPosition.objects.values_list("icao_hex", flat=True)) == ["ABC123"]
+
+    # While the stream is active it owns the table - the poll path stays out.
+    LiveAircraftPosition.objects.all().delete()
+    cache.set("aircraft_stream_active", True, timeout=30)
+    with override_settings(AIRCRAFT_STREAM_ENABLED=True):
+        _refresh_live_positions_from_cache([{"hex": "abc123", "lat": 34.0, "lon": -118.0}])
+    assert LiveAircraftPosition.objects.count() == 0
+    cache.delete("aircraft_stream_active")

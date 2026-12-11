@@ -452,3 +452,48 @@ class AirspaceBoundaryModelTest(TestCase):
         boundary.refresh_from_db()
         self.assertEqual(boundary.polygon["type"], "Polygon")
         self.assertEqual(len(boundary.polygon["coordinates"][0]), 5)
+
+
+# =============================================================================
+# Regression: G-AIRMET ids and altitude units (verified against the live AWC feed)
+# =============================================================================
+
+
+class TestGairmetHelpers:
+    def _feature(self, **overrides):
+        feature = {
+            "tag": "1C",
+            "product": "ZULU",
+            "forecastHour": 3,
+            "hazard": "FZLVL",
+            "level": "080",
+            "geometryType": "LINE",
+            "validTime": "2026-01-01T03:00:00Z",
+            "coords": [{"lat": 40.0, "lon": -100.0}, {"lat": 41.0, "lon": -99.0}],
+        }
+        feature.update(overrides)
+        return feature
+
+    def test_same_tag_different_features_get_distinct_ids(self):
+        from skyspy.tasks.airspace import _gairmet_advisory_id
+
+        a = _gairmet_advisory_id(self._feature())
+        b = _gairmet_advisory_id(self._feature(level="120", coords=[{"lat": 35.0, "lon": -90.0}]))
+        c = _gairmet_advisory_id(self._feature(forecastHour=6))
+        assert len({a, b, c}) == 3
+        assert all(len(value) <= 50 for value in (a, b, c))
+
+    def test_id_is_stable_for_an_unchanged_feature(self):
+        from skyspy.tasks.airspace import _gairmet_advisory_id
+
+        assert _gairmet_advisory_id(self._feature()) == _gairmet_advisory_id(self._feature())
+
+    def test_levels_are_hundreds_of_feet(self):
+        from skyspy.tasks.airspace import _gairmet_level_ft
+
+        assert _gairmet_level_ft("240") == 24000
+        assert _gairmet_level_ft("060") == 6000
+        assert _gairmet_level_ft(400) == 40000
+        assert _gairmet_level_ft("SFC") == 0
+        assert _gairmet_level_ft(None) is None
+        assert _gairmet_level_ft("FZL") is None

@@ -283,7 +283,8 @@ describe('useSocketIOData', () => {
 
       expect(processAircraftUpdate).toHaveBeenCalledWith(
         { type: 'aircraft:update', data: updateData },
-        expect.any(Function)
+        expect.any(Function),
+        expect.objectContaining({ hasAircraft: expect.any(Function) })
       );
     });
 

@@ -39,6 +39,7 @@ def score_aircraft_turbulence():
 
     by_hex: dict[str, dict] = {}
     scored = 0
+    failed = 0
     for ac in aircraft:
         hex_code = (ac.get("hex") or "").strip().upper()
         if not hex_code:
@@ -57,7 +58,11 @@ def score_aircraft_turbulence():
             alt = None
         try:
             result = assess_turbulence(float(lat), float(lon), alt)
-        except (ValueError, TypeError) as e:
+        except Exception as e:  # broad: per-aircraft boundary — one bad point/upstream error must not abort the batch
+            # Narrowing this to (ValueError, TypeError) let a weather-API failure
+            # inside assess_turbulence kill the whole run before turb:by_hex was
+            # written, so every turbulence badge/alert expired with the TTL.
+            failed += 1
             logger.debug("turbulence scoring skipped for %s: %s", hex_code, e)
             continue
 
@@ -66,8 +71,10 @@ def score_aircraft_turbulence():
         if result["level"] != "none":
             by_hex[hex_code] = {"score": result["score"], "level": result["level"]}
 
+    if failed:
+        logger.warning("turbulence scoring failed for %d of %d aircraft", failed, failed + scored)
     cache.set(CACHE_KEY_BY_HEX, by_hex, _ttl())
-    return {"status": "ok", "scored": scored, "flagged": len(by_hex)}
+    return {"status": "ok", "scored": scored, "flagged": len(by_hex), "failed": failed}
 
 
 def _ttl() -> int:

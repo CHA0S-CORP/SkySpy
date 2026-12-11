@@ -29,7 +29,7 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
-  GO_VERSION: '1.24.13'
+  GO_VERSION: '1.26.12'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -298,6 +298,10 @@ jobs:
       - uses: golangci/golangci-lint-action@v6
         with:
           version: latest
+          # Build the linter with the job's Go toolchain: the prebuilt v1
+          # binary is compiled with an older Go and cannot typecheck a newer
+          # standard library ("file requires newer Go version").
+          install-mode: goinstall
           working-directory: skyspy-go
       - name: Check gofmt
         working-directory: skyspy-go
@@ -703,7 +707,7 @@ jobs:
 
   test-e2e:
     name: E2E Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Playwright has no chromium build for ubuntu 26.04 yet
     needs: [detect-changes, test-python-integration, build-frontend]
     if: |
       always() &&
@@ -1019,7 +1023,7 @@ jobs:
             type=ref,event=pr
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix={{branch}}-
+            type=sha,prefix={{branch}}-,enable=${{ startsWith(github.ref, 'refs/heads/') }}
             type=raw,value=latest,enable={{is_default_branch}}
       - uses: docker/build-push-action@v6
         id: build

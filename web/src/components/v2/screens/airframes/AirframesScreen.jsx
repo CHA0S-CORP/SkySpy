@@ -44,8 +44,14 @@ export function AirframesScreen({ onSelectAircraft }) {
   // authenticated user with `assistant.view`, even in public mode (relaxed in
   // dev). Mirror that so anonymous visitors get a "sign in to generate" CTA
   // instead of a generate button that would 403.
-  const { config, hasPermission } = useAuth();
-  const genLocked = !config.devMode && !hasPermission('assistant.view');
+  // NOT hasPermission(): that returns true for everyone in public mode, which
+  // unlocked the generate button for anonymous visitors (who then 401/403).
+  const { config, isAuthenticated, user } = useAuth();
+  const canUseLlm =
+    isAuthenticated &&
+    (user?.isSuperuser === true ||
+      (Array.isArray(user?.permissions) && user.permissions.includes('assistant.view')));
+  const genLocked = !config.devMode && !canUseLlm;
 
   const queryClient = useQueryClient();
   // Type codes whose on-demand generation is in flight (drives the tile spinner

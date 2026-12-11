@@ -700,7 +700,7 @@ class AlertServiceTriggerTests(TestCase):
         AlertHistory.objects.all().delete()
         NotificationLog.objects.all().delete()
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_trigger_alert_stores_history(self, mock_sync_emit):
         """Test that triggered alerts are stored in history."""
         mock_sync_emit.return_value = True
@@ -728,7 +728,7 @@ class AlertServiceTriggerTests(TestCase):
         self.assertEqual(history.priority, "warning")
 
     @patch("skyspy.services.alerts.transaction")
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_trigger_alert_broadcasts_to_channel(self, mock_sync_emit, mock_transaction):
         """Test that triggered alerts are broadcast via Socket.IO."""
         mock_sync_emit.return_value = True
@@ -761,7 +761,7 @@ class AlertServiceTriggerTests(TestCase):
         rule = create_compiled_rule(db_rule)
         aircraft = {"hex": "ABC123", "flight": "UAL456"}
 
-        with patch("skyspy.services.alerts.sync_emit") as mock_sync_emit:
+        with patch("skyspy.services.alerts.broadcast_alert_triggered") as mock_sync_emit:
             mock_sync_emit.return_value = True
 
             # First trigger should succeed
@@ -785,7 +785,7 @@ class AlertServiceTriggerTests(TestCase):
         )
         rule = create_compiled_rule(db_rule)
 
-        with patch("skyspy.services.alerts.sync_emit") as mock_sync_emit:
+        with patch("skyspy.services.alerts.broadcast_alert_triggered") as mock_sync_emit:
             mock_sync_emit.return_value = True
 
             # First aircraft
@@ -816,7 +816,7 @@ class AlertServiceSuppressionAndAttributionTests(TestCase):
         AlertRule.objects.all().delete()
         User.objects.all().delete()
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_active_suppression_window_blocks_trigger(self, mock_sync_emit):
         mock_sync_emit.return_value = True
         db_rule = AlertRule.objects.create(
@@ -834,7 +834,7 @@ class AlertServiceSuppressionAndAttributionTests(TestCase):
         assert result is None
         assert AlertHistory.objects.count() == 0
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_no_suppression_window_allows_trigger(self, mock_sync_emit):
         mock_sync_emit.return_value = True
         db_rule = AlertRule.objects.create(
@@ -851,7 +851,7 @@ class AlertServiceSuppressionAndAttributionTests(TestCase):
         assert result is not None
         assert AlertHistory.objects.count() == 1
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_history_attributed_to_rule_owner(self, mock_sync_emit):
         mock_sync_emit.return_value = True
         owner = User.objects.create(username="rule-owner")
@@ -891,7 +891,7 @@ class AlertServiceCheckAlertsTests(TestCase):
         AlertRule.objects.all().delete()
         AlertHistory.objects.all().delete()
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_check_alerts_matches_enabled_rules(self, mock_sync_emit):
         """Test that check_alerts only evaluates enabled rules."""
         mock_sync_emit.return_value = True
@@ -922,7 +922,7 @@ class AlertServiceCheckAlertsTests(TestCase):
         self.assertEqual(len(triggered), 1)
         self.assertEqual(triggered[0]["rule_name"], "Enabled Rule")
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_check_alerts_respects_schedule(self, mock_sync_emit):
         """Test that check_alerts respects starts_at and expires_at."""
         mock_sync_emit.return_value = True
@@ -968,7 +968,7 @@ class AlertServiceCheckAlertsTests(TestCase):
         self.assertEqual(len(triggered), 1)
         self.assertEqual(triggered[0]["rule_name"], "Active Rule")
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_check_alerts_multiple_aircraft(self, mock_sync_emit):
         """Test check_alerts with multiple aircraft."""
         mock_sync_emit.return_value = True
@@ -992,7 +992,7 @@ class AlertServiceCheckAlertsTests(TestCase):
         # Two UAL flights should trigger
         self.assertEqual(len(triggered), 2)
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_check_alerts_multiple_rules(self, mock_sync_emit):
         """Test check_alerts with multiple rules matching same aircraft."""
         mock_sync_emit.return_value = True
@@ -1274,10 +1274,11 @@ class AlertServiceEdgeCaseTests(TestCase):
         )
         aircraft = {"hex": "ABC123"}
 
-        # Rule with no conditions should match everything
+        # A rule with no usable condition must match NOTHING (it used to match
+        # every aircraft and flood history/notifications).
         result = self.service._check_rule(rule, aircraft)
 
-        self.assertTrue(result)
+        self.assertFalse(result)
 
     def test_aircraft_without_hex(self):
         """Test handling of aircraft without ICAO hex."""
@@ -1291,7 +1292,7 @@ class AlertServiceEdgeCaseTests(TestCase):
 
         aircraft_list = [{"flight": "UAL456"}]  # No hex
 
-        with patch("skyspy.services.alerts.sync_emit") as mock_sync_emit:
+        with patch("skyspy.services.alerts.broadcast_alert_triggered") as mock_sync_emit:
             mock_sync_emit.return_value = True
 
             triggered = self.service.check_alerts(aircraft_list)
@@ -1358,7 +1359,7 @@ class TestBadRuleIsolation:
         AlertRule.objects.create(name="Good ICAO", rule_type="icao", operator="eq", value="ABC123", enabled=True)
 
         service = AlertService()
-        with patch("skyspy.services.alerts.sync_emit"):
+        with patch("skyspy.services.alerts.broadcast_alert_triggered"):
             triggered = service.check_alerts([{"hex": "ABC123", "squawk": "7700", "flight": "TEST1"}])
 
         assert [t["rule_name"] for t in triggered] == ["Good ICAO"]
@@ -1381,7 +1382,7 @@ class TestBadRuleIsolation:
 
         with (
             patch.object(service, "_get_rules_from_db", return_value=[bad, good]),
-            patch("skyspy.services.alerts.sync_emit"),
+            patch("skyspy.services.alerts.broadcast_alert_triggered"),
         ):
             triggered = service._check_alerts_full_iteration(
                 [{"hex": "ABC123", "flight": "TEST2"}], timezone.now(), timer
@@ -1483,7 +1484,7 @@ class TestCooldownClearedOnPersistFailure:
         service = AlertService()
 
         with (
-            patch("skyspy.services.alerts.sync_emit"),
+            patch("skyspy.services.alerts.broadcast_alert_triggered"),
             patch.object(AlertHistory.objects, "create", side_effect=DatabaseError("db down")),
             pytest.raises(DatabaseError),
         ):
@@ -1493,7 +1494,7 @@ class TestCooldownClearedOnPersistFailure:
 
         # The next evaluation cycle must be able to retry: the cooldown set
         # before the failed persist must have been cleared.
-        with patch("skyspy.services.alerts.sync_emit"):
+        with patch("skyspy.services.alerts.broadcast_alert_triggered"):
             alert = service._trigger_alert(rule, aircraft)
 
         assert alert is not None
@@ -1523,7 +1524,7 @@ class TestCooldownClearedOnPersistFailure:
             return real_create(*args, **kwargs)
 
         with (
-            patch("skyspy.services.alerts.sync_emit"),
+            patch("skyspy.services.alerts.broadcast_alert_triggered"),
             patch.object(AlertHistory.objects, "create", side_effect=create_side_effect),
         ):
             triggered = service.check_alerts(aircraft_list)
@@ -1572,3 +1573,440 @@ class TurbulenceRuleTests(TestCase):
         # Un-flagged aircraft is left untouched.
         assert "turbulence_level" not in aircraft[1]
         cache.delete(CACHE_KEY_BY_HEX)
+
+
+# =============================================================================
+# Audit regression tests (pytest-style)
+# =============================================================================
+
+
+def _fake_db_rule(**overrides):
+    """Minimal stand-in for an AlertRule row (no DB) for CompiledRule.from_db_rule."""
+    from types import SimpleNamespace
+
+    base = {
+        "id": 1,
+        "name": "r",
+        "rule_type": None,
+        "operator": "eq",
+        "value": None,
+        "conditions": None,
+        "priority": "info",
+        "cooldown_minutes": 5,
+        "api_url": None,
+        "owner_id": None,
+        "visibility": "private",
+        "is_system": False,
+        "starts_at": None,
+        "expires_at": None,
+        "suppression_windows": [],
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def _conditions(top_logic, *groups):
+    return {"logic": top_logic, "groups": [{"logic": logic, "conditions": conds} for logic, conds in groups]}
+
+
+_MIL = {"type": "military", "operator": "eq", "value": "true"}
+_SQK = {"type": "squawk", "operator": "eq", "value": "7700"}
+_DIST = {"type": "distance", "operator": "lt", "value": "5"}
+_ALT = {"type": "altitude", "operator": "gt", "value": "30000"}
+
+
+class TestRuleWithoutUsableCondition:
+    """An empty / blank rule must never match (it used to match every aircraft)."""
+
+    def test_rule_with_no_type_value_or_conditions_never_matches(self):
+        service = AlertService()
+        rule = service._create_temp_rule({"name": "empty"})
+        assert service._check_rule(rule, {"hex": "ABC123", "flight": "UAL1"}) is False
+
+    @pytest.mark.parametrize("value", [None, "", "   "])
+    def test_rule_with_type_but_blank_value_never_matches(self, value):
+        service = AlertService()
+        rule = service._create_temp_rule({"name": "blank", "type": "military", "value": value})
+        assert service._check_rule(rule, {"hex": "ABC123", "military": True}) is False
+
+    @pytest.mark.parametrize("operator", ["contains", "startswith", "endswith", "eq", "regex"])
+    def test_blank_valued_condition_never_matches(self, operator):
+        service = AlertService()
+        assert service._compare_values("UAL123", operator, "") is False
+        assert service._compare_values("UAL123", operator, "  ") is False
+
+    def test_blank_valued_complex_condition_never_matches(self):
+        service = AlertService()
+        conditions = _conditions("AND", ("AND", [{"type": "callsign", "operator": "contains", "value": ""}]))
+        rule = service._create_temp_rule({"name": "blank-complex", "conditions": conditions})
+        assert service._check_rule(rule, {"hex": "ABC123", "flight": "UAL123"}) is False
+
+    def test_numeric_json_condition_value_does_not_raise(self):
+        """A JSON number as a condition value used to raise AttributeError (.upper on int)."""
+        service = AlertService()
+        assert service._compare_values("A35000", "contains", 35000) is True
+        assert service._compare_values(40000, "gt", 35000) is True
+
+    def test_valid_rule_still_matches(self):
+        service = AlertService()
+        rule = service._create_temp_rule({"name": "ok", "type": "icao", "value": "ABC123"})
+        assert service._check_rule(rule, {"hex": "ABC123"}) is True
+        assert service._check_rule(rule, {"hex": "DEF456"}) is False
+
+
+class TestOperatorAliases:
+    """`ne` and `in` are accepted by the API and must actually evaluate."""
+
+    def test_ne_is_alias_of_neq(self):
+        service = AlertService()
+        assert service._compare_values("DAL456", "ne", "UAL123") is True
+        assert service._compare_values("ual123", "ne", "UAL123") is False
+
+    def test_in_matches_comma_separated_list(self):
+        service = AlertService()
+        assert service._compare_values("7600", "in", "7500, 7600,7700") is True
+        assert service._compare_values("1200", "in", "7500,7600,7700") is False
+        assert service._compare_values("fire", "in", "GA,Fire") is True
+
+    def test_in_with_numeric_aircraft_value(self):
+        service = AlertService()
+        assert service._compare_values(35000, "in", "30000,35000") is True
+
+
+class TestNumericEquality:
+    """eq/neq compare numerically for numeric aircraft values only."""
+
+    def test_float_aircraft_value_equals_integer_rule_value(self):
+        service = AlertService()
+        assert service._compare_values(5.0, "eq", "5") is True
+        assert service._compare_values(35000.0, "eq", "35000") is True
+        assert service._compare_values(5.0, "neq", "5") is False
+        assert service._compare_values(5.5, "eq", "5") is False
+
+    def test_string_fields_never_compare_numerically(self):
+        """Hex codes that parse as floats (0E1234 == 0.0) must stay distinct."""
+        service = AlertService()
+        assert service._compare_values("0E1234", "eq", "0E5678") is False
+        assert service._compare_values("0421", "eq", "421") is False
+        assert service._compare_values("7700", "eq", "7700") is True
+
+    def test_bool_is_not_treated_as_number(self):
+        service = AlertService()
+        assert service._compare_values(True, "eq", "1") is False
+
+
+class TestConditionHintsRespectOrLogic:
+    """Pre-filter hints are hard requirements, so OR branches must not set them."""
+
+    def test_or_between_groups_sets_no_military_hint(self):
+        rule = CompiledRule.from_db_rule(_fake_db_rule(conditions=_conditions("OR", ("AND", [_MIL]), ("AND", [_SQK]))))
+        assert rule.requires_military is False
+        # The civilian 7700 must get past the pre-filter and match.
+        civilian = {"hex": "ABC123", "squawk": "7700", "military": False}
+        assert rule.can_match(civilian) is True
+        assert AlertService()._check_rule(rule, civilian) is True
+
+    def test_or_inside_group_sets_no_position_hint(self):
+        rule = CompiledRule.from_db_rule(
+            _fake_db_rule(
+                conditions=_conditions(
+                    "AND", ("OR", [_DIST, {"type": "callsign", "operator": "startswith", "value": "N"}])
+                )
+            )
+        )
+        assert rule.requires_position is False
+        assert rule.can_match({"hex": "ABC123", "flight": "N123AB"}) is True
+
+    def test_and_logic_still_sets_hints(self):
+        rule = CompiledRule.from_db_rule(
+            _fake_db_rule(conditions=_conditions("AND", ("AND", [_MIL, _ALT]), ("AND", [_DIST])))
+        )
+        assert rule.requires_military is True
+        assert rule.requires_altitude is True
+        assert rule.requires_position is True
+
+    def test_hint_required_by_every_or_branch_is_kept(self):
+        rule = CompiledRule.from_db_rule(
+            _fake_db_rule(conditions=_conditions("OR", ("AND", [_MIL, _ALT]), ("AND", [_MIL, _SQK])))
+        )
+        assert rule.requires_military is True
+        assert rule.requires_altitude is False
+
+    def test_vertical_rate_does_not_require_ground_speed(self):
+        simple = CompiledRule.from_db_rule(_fake_db_rule(rule_type="vertical_rate", operator="lt", value="-3000"))
+        assert simple.requires_speed is False
+        # Aircraft reporting a vertical rate but no ground speed must be evaluated.
+        aircraft = {"hex": "ABC123", "vr": -4000}
+        assert simple.can_match(aircraft) is True
+        assert AlertService()._check_rule(simple, aircraft) is True
+
+        complex_rule = CompiledRule.from_db_rule(
+            _fake_db_rule(
+                conditions=_conditions("AND", ("AND", [{"type": "vertical_rate", "operator": "lt", "value": "-3000"}]))
+            )
+        )
+        assert complex_rule.requires_speed is False
+
+
+class TestRuleCacheFreshness:
+    """Cache must not stay stale forever, nor re-query when there are no rules."""
+
+    @staticmethod
+    def _cache_without_redis():
+        from skyspy.services.alert_rule_cache import AlertRuleCache
+
+        cache = AlertRuleCache()
+        cache._redis = False
+        cache._redis_retry_at = float("inf")
+        return cache
+
+    def test_max_age_forces_refresh_even_when_version_matches(self):
+        import time
+
+        cache = self._cache_without_redis()
+        cache._loaded = True
+        cache._local_version = "v1"
+        cache._local_refreshed_at = time.time()
+        assert cache._needs_refresh("v1") is False
+
+        cache._local_refreshed_at = time.time() - (cache.MAX_AGE + 1)
+        assert cache._needs_refresh("v1") is True
+        assert cache._is_expired() is True
+
+    def test_invalidate_marks_cache_unloaded(self):
+        cache = self._cache_without_redis()
+        cache._loaded = True
+        cache.invalidate()
+        assert cache._loaded is False
+        assert cache._needs_refresh(cache._NO_VERSION_SENTINEL) is True
+
+    @pytest.mark.django_db
+    def test_zero_rules_does_not_requery_per_aircraft(self, django_assert_num_queries):
+        AlertRule.objects.all().delete()
+        cache = self._cache_without_redis()
+
+        assert cache.get_rules_for_aircraft({"hex": "ABC123"}) == []
+        assert cache._loaded is True
+        with django_assert_num_queries(0):
+            for i in range(5):
+                assert cache.get_rules_for_aircraft({"hex": f"ABC{i:03d}"}) == []
+
+    def test_redis_bootstrap_is_retried_after_backoff(self):
+        import time
+
+        from skyspy.services.alert_rule_cache import AlertRuleCache
+
+        cache = AlertRuleCache()
+        cache._redis = False
+        cache._redis_retry_at = time.time() + 1000
+        fake_module = MagicMock()
+        with patch.dict("sys.modules", {"redis": fake_module}):
+            assert cache.redis is None  # still backing off: no reconnect attempt
+            fake_module.from_url.assert_not_called()
+
+            cache._redis_retry_at = 0.0
+            assert cache.redis is fake_module.from_url.return_value
+
+
+class TestCooldownFallback:
+    """In-memory (Redis-down) cooldown behaviour."""
+
+    def test_long_cooldown_survives_cleanup(self):
+        from skyspy.services.alert_cooldowns import LRUCooldownCache, _CooldownEntry
+
+        cache = LRUCooldownCache()
+        now = timezone.now()
+        # 6h cooldown triggered 45 minutes ago: still active, must be kept.
+        cache.set((1, "ABC123"), _CooldownEntry(now - timedelta(minutes=45), 6 * 3600))
+        # 5-minute cooldown triggered 45 minutes ago: expired, may be purged.
+        cache.set((2, "ABC123"), _CooldownEntry(now - timedelta(minutes=45), 300))
+
+        cache._last_cleanup = 0.0
+        cache.set((3, "ABC123"), _CooldownEntry(now, 300))  # triggers cleanup
+
+        assert cache.get((1, "ABC123")) is not None
+        assert cache.get((2, "ABC123")) is None
+        assert cache.get((3, "ABC123")) is not None
+
+    def test_zero_cooldown_is_clamped_for_redis(self):
+        """SETEX rejects TTL 0; a 0 cooldown must not fall through to fire every cycle."""
+        from skyspy.services.alert_cooldowns import DistributedCooldownManager
+
+        manager = DistributedCooldownManager()
+        manager._redis = MagicMock()
+        script = MagicMock(return_value=[1, None])
+        manager._lua_script = script
+
+        can_trigger, _ = manager.check_and_set(7, "abc123", 0)
+
+        assert can_trigger is True
+        assert script.call_args.kwargs["args"][1] == 1
+
+    def test_redis_bootstrap_is_retried_after_backoff(self):
+        import time
+
+        from skyspy.services.alert_cooldowns import DistributedCooldownManager
+
+        manager = DistributedCooldownManager()
+        manager._redis = False
+        manager._redis_retry_at = time.time() + 1000
+        fake_module = MagicMock()
+        with patch.dict("sys.modules", {"redis": fake_module}):
+            assert manager.redis is None
+            fake_module.from_url.assert_not_called()
+
+            manager._redis_retry_at = 0.0
+            assert manager.redis is fake_module.from_url.return_value
+
+
+class TestSuppressionWindows:
+    """Overnight windows belong to the day they START on."""
+
+    # 2026-12-05 is a Saturday, 2026-12-06 a Sunday.
+    WINDOW = [{"day": "saturday", "start": "22:00", "end": "08:00"}]
+
+    @staticmethod
+    def _at(day, hour, minute=0):
+        from datetime import datetime
+
+        return datetime(2026, 12, day, hour, minute)
+
+    def test_overnight_window_covers_next_morning(self):
+        from skyspy.models.alerts import evaluate_suppression_windows
+
+        assert evaluate_suppression_windows(self.WINDOW, now=self._at(5, 23)) is True  # Sat 23:00
+        assert evaluate_suppression_windows(self.WINDOW, now=self._at(6, 2)) is True  # Sun 02:00
+
+    def test_overnight_window_does_not_cover_same_day_morning(self):
+        from skyspy.models.alerts import evaluate_suppression_windows
+
+        assert evaluate_suppression_windows(self.WINDOW, now=self._at(5, 2)) is False  # Sat 02:00
+        assert evaluate_suppression_windows(self.WINDOW, now=self._at(6, 23)) is False  # Sun 23:00
+        assert evaluate_suppression_windows(self.WINDOW, now=self._at(5, 12)) is False  # Sat noon
+
+    def test_overnight_window_without_day_applies_every_day(self):
+        from skyspy.models.alerts import evaluate_suppression_windows
+
+        window = [{"start": "22:00", "end": "08:00"}]
+        assert evaluate_suppression_windows(window, now=self._at(7, 3)) is True
+        assert evaluate_suppression_windows(window, now=self._at(7, 12)) is False
+
+    def test_same_day_window(self):
+        from skyspy.models.alerts import evaluate_suppression_windows
+
+        window = [{"day": "saturday", "start": "09:00", "end": "17:00"}]
+        assert evaluate_suppression_windows(window, now=self._at(5, 10)) is True
+        assert evaluate_suppression_windows(window, now=self._at(6, 10)) is False
+
+    def test_malformed_window_does_not_disable_the_others(self):
+        from skyspy.models.alerts import evaluate_suppression_windows
+
+        windows = [
+            {"day": None, "start": None, "end": None},
+            "garbage",
+            {"day": None, "start": "09:00", "end": "17:00"},
+        ]
+        assert evaluate_suppression_windows(windows, now=self._at(5, 10)) is True
+
+
+class TestAlertRuleSerializerValidation:
+    """The API must reject rules the evaluator can never (or always) fire."""
+
+    def test_create_rejects_rule_without_condition(self):
+        from skyspy.serializers.alerts import AlertRuleCreateSerializer
+
+        assert not AlertRuleCreateSerializer(data={"name": "empty"}).is_valid()
+        assert not AlertRuleCreateSerializer(data={"name": "no value", "type": "military"}).is_valid()
+
+    def test_create_accepts_simple_and_complex_rules(self):
+        from skyspy.serializers.alerts import AlertRuleCreateSerializer
+
+        assert AlertRuleCreateSerializer(data={"name": "ok", "type": "squawk", "value": "7700"}).is_valid()
+        complex_data = {"name": "ok2", "conditions": _conditions("OR", ("AND", [_MIL]), ("AND", [_SQK]))}
+        assert AlertRuleCreateSerializer(data=complex_data).is_valid()
+
+    def test_zero_cooldown_rejected(self):
+        from skyspy.serializers.alerts import AlertRuleCreateSerializer, AlertRuleUpdateSerializer
+
+        data = {"name": "ok", "type": "squawk", "value": "7700", "cooldown_minutes": 0}
+        serializer = AlertRuleCreateSerializer(data=data)
+        assert not serializer.is_valid()
+        assert "cooldown_minutes" in serializer.errors
+        assert not AlertRuleUpdateSerializer(data={"cooldown_minutes": 0}, partial=True).is_valid()
+
+    def test_update_cannot_strip_the_only_condition(self):
+        from skyspy.serializers.alerts import AlertRuleUpdateSerializer
+
+        instance = _fake_db_rule(rule_type="squawk", value="7700", conditions=None)
+        assert not AlertRuleUpdateSerializer(instance, data={"value": None}, partial=True).is_valid()
+        # Unrelated edits to a healthy rule stay valid.
+        assert AlertRuleUpdateSerializer(instance, data={"enabled": False}, partial=True).is_valid()
+
+
+@pytest.mark.django_db
+class TestOwnerNotificationPreferences:
+    """Rule-owner preferences (min priority, quiet hours) gate the rule's channels."""
+
+    @staticmethod
+    def _setup(**pref_kwargs):
+        from types import SimpleNamespace
+
+        from skyspy.models.notifications import NotificationChannel, UserNotificationPreference
+
+        user = User.objects.create_user(username="pref_owner", password="x")
+        channel = NotificationChannel.objects.create(
+            name="Owner Discord", channel_type="discord", apprise_url="discord://id/token"
+        )
+        other = NotificationChannel.objects.create(
+            name="No Pref", channel_type="discord", apprise_url="discord://id2/token2"
+        )
+        UserNotificationPreference.objects.create(user=user, channel=channel, **pref_kwargs)
+        return SimpleNamespace(owner_id=user.id), channel, other
+
+    def test_min_priority_mutes_lower_priority_alerts(self):
+        rule, channel, other = self._setup(min_priority="critical")
+        ids = [channel.id, other.id]
+
+        assert AlertService._owner_muted_channel_ids(rule, ids, "info") == {channel.id}
+        assert AlertService._owner_muted_channel_ids(rule, ids, "critical") == set()
+
+    def test_quiet_hours_mute_non_critical_but_never_critical(self):
+        from datetime import time as dtime
+
+        # 00:00-23:59 == always inside quiet hours; critical overrides (model default).
+        rule, channel, other = self._setup(quiet_hours_start=dtime(0, 0), quiet_hours_end=dtime(23, 59, 59))
+        ids = [channel.id, other.id]
+
+        assert AlertService._owner_muted_channel_ids(rule, ids, "warning") == {channel.id}
+        assert AlertService._owner_muted_channel_ids(rule, ids, "critical") == set()
+
+    def test_channel_without_preference_row_is_unaffected(self):
+        rule, _channel, other = self._setup(min_priority="critical")
+
+        assert AlertService._owner_muted_channel_ids(rule, [other.id], "info") == set()
+
+    def test_rule_without_owner_is_unaffected(self):
+        from types import SimpleNamespace
+
+        _rule, channel, _other = self._setup(min_priority="critical")
+
+        assert AlertService._owner_muted_channel_ids(SimpleNamespace(owner_id=None), [channel.id], "info") == set()
+
+    def test_send_notification_skips_muted_owner_channel(self):
+        rule_ns, channel, other = self._setup(min_priority="critical")
+        NotificationConfig.objects.update_or_create(pk=1, defaults={"enabled": False, "apprise_urls": ""})
+        db_rule = AlertRule.objects.create(
+            name="Owner rule",
+            rule_type="squawk",
+            value="7700",
+            owner_id=rule_ns.owner_id,
+            use_global_notifications=False,
+        )
+        db_rule.notification_channels.set([channel, other])
+        alert_data = {"rule_id": db_rule.id, "rule_name": db_rule.name, "priority": "info", "message": "m"}
+
+        with patch("skyspy.tasks.notifications.send_notification_task") as mock_task:
+            AlertService()._send_notification(alert_data, db_rule)
+
+        urls = [call.kwargs["channel_url"] for call in mock_task.delay.call_args_list]
+        assert urls == [other.apprise_url]

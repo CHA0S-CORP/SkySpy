@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { DEFAULT_OVERLAYS, OVERLAY_DEFS, overlaysActiveCount, makeRadarMatchFn } from './mapState';
+import {
+  DEFAULT_OVERLAYS,
+  OVERLAY_DEFS,
+  overlaysActiveCount,
+  makeRadarMatchFn,
+  normalizeBbox,
+} from './mapState';
 
 describe('makeRadarMatchFn (assistant radar filter)', () => {
   const ac = (o) => ({ hex: 'A11111', flight: 'N123', category: 'A1', t: 'C172', ...o });
@@ -102,5 +108,39 @@ describe('mapState overlay defaults', () => {
   it('overlaysActiveCount counts pireps but not the always-on range rings', () => {
     expect(overlaysActiveCount({ rangeRings: true })).toBe(0);
     expect(overlaysActiveCount({ pireps: true, notams: true })).toBe(2);
+  });
+});
+
+describe('normalizeBbox (cluster request viewport)', () => {
+  const bounds = (s, w, n, e) => ({
+    getSouth: () => s,
+    getWest: () => w,
+    getNorth: () => n,
+    getEast: () => e,
+  });
+
+  it('passes a normal box through', () => {
+    expect(normalizeBbox(bounds(30, -120, 40, -110))).toEqual({
+      south: 30,
+      west: -120,
+      north: 40,
+      east: -110,
+    });
+  });
+
+  it('wraps a panned world copy back into [-180, 180]', () => {
+    const b = normalizeBbox(bounds(30, 240, 40, 250));
+    expect(b.west).toBeCloseTo(-120);
+    expect(b.east).toBeCloseTo(-110);
+  });
+
+  it('widens to the full range across the antimeridian or a whole-world view', () => {
+    expect(normalizeBbox(bounds(-10, 170, 10, 190))).toMatchObject({ west: -180, east: 180 });
+    expect(normalizeBbox(bounds(-95, -285, 95, 52))).toEqual({
+      south: -90,
+      west: -180,
+      north: 90,
+      east: 180,
+    });
   });
 });

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query';
 import { Icon, LiveIndicator, Switch, toast } from '../../primitives';
 import { useDetailData } from './useDetailData';
+import { postAuthed } from '../../../../lib/authedJson';
 import {
   countryCodeToFlag,
   externalLinks,
@@ -457,12 +458,20 @@ export function DetailScreen({
     const hexUC = (hex || '').toUpperCase();
     setPhotoFetching(true);
     toast('Fetching photo…');
-    try {
-      await fetch(`${apiBase}/api/v1/airframes/${hexUC}/photos/fetch/?force=true`, {
-        method: 'POST',
-      });
-    } catch {
-      // Network hiccup on the trigger - poll anyway; the task may still have run.
+    // postAuthed attaches the bearer (this is a write: it needs auth outside
+    // public mode). A network hiccup resolves to null - poll anyway, the task
+    // may still have run - but an explicit rejection means nothing was queued.
+    const trigger = await postAuthed(
+      `${apiBase}/api/v1/airframes/${hexUC}/photos/fetch/?force=true`
+    );
+    if (trigger && !trigger.ok) {
+      setPhotoFetching(false);
+      toast(
+        trigger.status === 401 || trigger.status === 403
+          ? 'Sign in to fetch photos'
+          : 'Photo fetch failed'
+      );
+      return;
     }
     let attempts = 0;
     stopPhotoPoll();
@@ -487,10 +496,17 @@ export function DetailScreen({
     const hexUC = (hex || '').toUpperCase();
     setAirframeRefreshing(true);
     toast('Refreshing airframe data…');
-    try {
-      await fetch(`${apiBase}/api/v1/airframes/${hexUC}/refresh/`, { method: 'POST' });
-    } catch {
-      // Trigger may still have run server-side; re-poll regardless.
+    // Authenticated write. null = network error (the trigger may still have run
+    // server-side, so re-poll regardless); a rejection is surfaced.
+    const trigger = await postAuthed(`${apiBase}/api/v1/airframes/${hexUC}/refresh/`);
+    if (trigger && !trigger.ok) {
+      setAirframeRefreshing(false);
+      toast(
+        trigger.status === 401 || trigger.status === 403
+          ? 'Sign in to refresh airframe data'
+          : 'Airframe refresh failed'
+      );
+      return;
     }
     // Re-poll the record (useDetailData keeps polling while it's unpopulated) and
     // force the flight-history card to re-check for new sessions.
@@ -1197,7 +1213,12 @@ export function DetailScreen({
           <button
             type="button"
             className="v2-det__playbtn"
-            onClick={() => setPlaying(!playing)}
+            onClick={() => {
+              // Play at the end of the track restarts from the beginning (it
+              // used to tick once at 100 and stop).
+              if (!playing && pos >= 100) setPos(0);
+              setPlaying(!playing);
+            }}
             aria-label={playing ? 'Pause playback' : 'Play playback'}
           >
             <Icon name={playing ? 'pause' : 'play'} size={17} />

@@ -182,7 +182,7 @@ class TestAlertPipelineEndToEnd:
     → alert triggering → history recording → notification dispatch.
     """
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_simple_icao_rule_triggers_and_records_history(
         self, mock_emit, alert_service, icao_rule, mock_aircraft, cleanup_alerts
     ):
@@ -203,7 +203,7 @@ class TestAlertPipelineEndToEnd:
         assert record.priority == "warning"
         assert record.aircraft_data is not None
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_callsign_prefix_rule_matches(self, mock_emit, alert_service, callsign_rule, mock_aircraft, cleanup_alerts):
         """Callsign startswith rule matches UAL123."""
         triggered = alert_service.check_alerts([mock_aircraft])
@@ -211,7 +211,7 @@ class TestAlertPipelineEndToEnd:
         assert len(triggered) == 1
         assert triggered[0]["rule_name"] == "United Airlines Watch"
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_multiple_rules_match_same_aircraft(
         self, mock_emit, alert_service, icao_rule, callsign_rule, mock_aircraft, cleanup_alerts
     ):
@@ -226,7 +226,7 @@ class TestAlertPipelineEndToEnd:
         # Both should have AlertHistory records
         assert AlertHistory.objects.count() == 2
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_cooldown_blocks_duplicate_trigger(
         self, mock_emit, alert_service, icao_rule, mock_aircraft, cleanup_alerts
     ):
@@ -242,7 +242,7 @@ class TestAlertPipelineEndToEnd:
         # Only one AlertHistory record should exist
         assert AlertHistory.objects.count() == 1
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_different_aircraft_bypass_cooldown(self, mock_emit, alert_service, callsign_rule, cleanup_alerts):
         """Different aircraft matching the same rule are not blocked by each other's cooldown."""
         aircraft1 = {
@@ -266,7 +266,7 @@ class TestAlertPipelineEndToEnd:
         assert len(triggered) == 2
         assert AlertHistory.objects.count() == 2
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_disabled_rule_does_not_trigger(self, mock_emit, alert_service, icao_rule, mock_aircraft, cleanup_alerts):
         """Disabled rules are not evaluated."""
         icao_rule.enabled = False
@@ -276,7 +276,7 @@ class TestAlertPipelineEndToEnd:
         assert len(triggered) == 0
         assert AlertHistory.objects.count() == 0
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_expired_rule_does_not_trigger(self, mock_emit, alert_service, mock_aircraft, cleanup_alerts, db):
         """Rules past their expires_at date are not evaluated."""
         AlertRule.objects.create(
@@ -291,7 +291,7 @@ class TestAlertPipelineEndToEnd:
         triggered = alert_service.check_alerts([mock_aircraft])
         assert len(triggered) == 0
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_future_rule_does_not_trigger(self, mock_emit, alert_service, mock_aircraft, cleanup_alerts, db):
         """Rules before their starts_at date are not evaluated."""
         AlertRule.objects.create(
@@ -306,7 +306,7 @@ class TestAlertPipelineEndToEnd:
         triggered = alert_service.check_alerts([mock_aircraft])
         assert len(triggered) == 0
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_emergency_squawk_triggers_critical_alert(
         self, mock_emit, alert_service, squawk_emergency_rule, emergency_aircraft, cleanup_alerts
     ):
@@ -320,7 +320,7 @@ class TestAlertPipelineEndToEnd:
         record = AlertHistory.objects.first()
         assert record.priority == "critical"
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_complex_conditions_rule(self, mock_emit, alert_service, complex_rule, military_aircraft, cleanup_alerts):
         """Complex AND conditions: military + low altitude."""
         triggered = alert_service.check_alerts([military_aircraft])
@@ -328,7 +328,7 @@ class TestAlertPipelineEndToEnd:
         assert len(triggered) == 1
         assert triggered[0]["rule_name"] == "Low Military Aircraft"
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_complex_conditions_partial_match_no_trigger(
         self, mock_emit, alert_service, complex_rule, mock_aircraft, cleanup_alerts
     ):
@@ -337,7 +337,7 @@ class TestAlertPipelineEndToEnd:
         triggered = alert_service.check_alerts([mock_aircraft])
         assert len(triggered) == 0
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_socket_emit_called_on_trigger(
         self, mock_emit, alert_service, icao_rule, mock_aircraft, cleanup_alerts, django_capture_on_commit_callbacks
     ):
@@ -348,11 +348,12 @@ class TestAlertPipelineEndToEnd:
             alert_service.check_alerts([mock_aircraft])
 
         assert mock_emit.called
-        event, payload = mock_emit.call_args[0][:2]
-        assert event == "alert:triggered"
+        # broadcast_alert_triggered(alert_data, owner_id=..., visibility=...) emits
+        # "alert:triggered" to the rooms allowed to see this rule.
+        payload = mock_emit.call_args[0][0]
         assert payload["icao"] == "A12345"
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_rule_last_triggered_updated(self, mock_emit, alert_service, icao_rule, mock_aircraft, cleanup_alerts):
         """Rule's last_triggered timestamp is updated after trigger."""
         before = timezone.now()
@@ -363,7 +364,7 @@ class TestAlertPipelineEndToEnd:
         assert icao_rule.last_triggered is not None
         assert icao_rule.last_triggered >= before
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_no_match_creates_no_records(self, mock_emit, alert_service, icao_rule, cleanup_alerts):
         """Aircraft that doesn't match any rule creates no AlertHistory records."""
         non_matching = {
@@ -388,7 +389,7 @@ class TestAlertPipelineNotifications:
     Verifies that triggered alerts flow through to the notification system.
     """
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     @patch("apprise.Apprise")
     def test_trigger_sends_notification_via_apprise(
         self, mock_apprise_cls, mock_emit, alert_service, cleanup_alerts, db
@@ -397,7 +398,7 @@ class TestAlertPipelineNotifications:
         # Set up NotificationConfig with a URL
         config = NotificationConfig.get_config()
         config.enabled = True
-        config.apprise_urls = "json://localhost:8080/notify"
+        config.apprise_urls = "discord://webhook_id/webhook_token"
         config.save()
 
         # Create rule
@@ -433,7 +434,7 @@ class TestAlertPipelineNotifications:
         # Clean up
         NotificationConfig.objects.all().delete()
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     def test_trigger_skips_notification_when_disabled(self, mock_emit, alert_service, cleanup_alerts, db):
         """No notification sent when NotificationConfig is disabled."""
         config = NotificationConfig.get_config()
@@ -468,7 +469,7 @@ class TestAlertPipelineNotifications:
         # Clean up
         NotificationConfig.objects.all().delete()
 
-    @patch("skyspy.services.alerts.sync_emit")
+    @patch("skyspy.services.alerts.broadcast_alert_triggered")
     @patch("skyspy.tasks.notifications.send_webhook_task")
     def test_webhook_queued_when_rule_has_api_url(
         self, mock_webhook_task, mock_emit, alert_service, cleanup_alerts, db

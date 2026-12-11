@@ -164,7 +164,10 @@ class CompiledRule:
                 flags["position"] = True
             elif rule.rule_type == "altitude":
                 flags["altitude"] = True
-            elif rule.rule_type in ("speed", "vertical_rate"):
+            elif rule.rule_type == "speed":
+                # NOTE: vertical_rate deliberately sets no hint - requires_speed
+                # checks `gs`, and an aircraft can report a vertical rate
+                # without a ground speed (the evaluator handles a missing vr).
                 flags["speed"] = True
             elif rule.rule_type == "icao" and rule.operator == "eq":
                 target_icao = (rule.value or "").upper()
@@ -214,23 +217,51 @@ class CompiledRule:
             compiled_regex=compiled_regex,
         )
 
-    @staticmethod
-    def _analyze_conditions(conditions: dict, flags: dict[str, bool]) -> None:
-        """Analyze complex conditions for optimization hints."""
-        # This is a simplified analysis - full implementation would
-        # recursively check all nested conditions
-        groups = conditions.get("groups", [])
+    # Condition types that imply a hard pre-filter requirement.
+    _HINT_FOR_TYPE = {
+        "military": "military",
+        "distance": "position",
+        "altitude": "altitude",
+        "speed": "speed",
+    }
+
+    @classmethod
+    def _analyze_conditions(cls, conditions: dict, flags: dict[str, bool]) -> None:
+        """Analyze complex conditions for optimization hints.
+
+        A hint is a HARD pre-filter (aircraft lacking the field are skipped
+        before evaluation), so it may only be set when the rule cannot match
+        without it: required by every branch of an OR, by any branch of an AND.
+        Setting it from a single OR branch (the old behaviour) silently dropped
+        e.g. the squawk-7700 branch of "military OR squawk=7700" for every
+        civilian aircraft.
+        """
+        if not isinstance(conditions, dict):
+            return
+        groups = conditions.get("groups") or []
+        group_sets: list[set[str]] = []
         for group in groups:
-            for cond in group.get("conditions", []):
-                cond_type = cond.get("type")
-                if cond_type == "military":
-                    flags["military"] = True
-                elif cond_type == "distance":
-                    flags["position"] = True
-                elif cond_type == "altitude":
-                    flags["altitude"] = True
-                elif cond_type in ("speed", "vertical_rate"):
-                    flags["speed"] = True
+            if not isinstance(group, dict):
+                continue
+            cond_sets = []
+            for cond in group.get("conditions") or []:
+                hint = cls._HINT_FOR_TYPE.get(cond.get("type")) if isinstance(cond, dict) else None
+                cond_sets.append({hint} if hint else set())
+            if not cond_sets:
+                continue
+            if str(group.get("logic", "AND")).upper() == "AND":
+                group_sets.append(set().union(*cond_sets))
+            else:
+                group_sets.append(set.intersection(*cond_sets))
+
+        if not group_sets:
+            return
+        if str(conditions.get("logic", "AND")).upper() == "AND":
+            required = set().union(*group_sets)
+        else:
+            required = set.intersection(*group_sets)
+        for hint in required:
+            flags[hint] = True
 
 
 class AlertRuleCache:
@@ -256,7 +287,12 @@ class AlertRuleCache:
         self._local_refreshed_at: float = 0.0
         self._lock = Lock()
         self._redis = None
+        self._redis_retry_at = 0.0
         self._initialized = False
+        # True once a refresh has populated the cache - distinct from "has
+        # rules", so a deployment with ZERO enabled rules doesn't re-query the
+        # DB/Redis for every aircraft on every cycle.
+        self._loaded = False
 
         # Segmented indexes for O(1) rule lookup
         self._rules_by_icao: dict[str, list[CompiledRule]] = {}
@@ -267,16 +303,22 @@ class AlertRuleCache:
     @property
     def redis(self):
         """Lazy-load Redis connection."""
-        if self._redis is None:
+        # A failed bootstrap (self._redis is False) is retried after
+        # REDIS_RETRY_SEC - one slow Redis at worker boot must not pin this
+        # process to the in-memory fallback for its whole lifetime.
+        if self._redis is None or (self._redis is False and time.time() >= self._redis_retry_at):
             try:
                 import redis
 
                 redis_url = getattr(settings, "REDIS_URL", "redis://redis:6379/0")
-                self._redis = redis.from_url(redis_url, decode_responses=True)
-                self._redis.ping()
+                client = redis.from_url(redis_url, decode_responses=True)
+                client.ping()
+                self._redis = client
             except (ImportError, *REDIS_ERRORS) as e:
-                logger.warning(f"Redis not available for rule cache: {e}")
+                if self._redis is None:
+                    logger.warning(f"Redis not available for rule cache: {e}")
                 self._redis = False
+                self._redis_retry_at = time.time() + self.REDIS_RETRY_SEC
         return self._redis if self._redis else None
 
     # Sentinel value indicating no version is set (cannot match legitimate versions)
@@ -287,12 +329,26 @@ class AlertRuleCache:
     # signals whose on_commit hasn't fired) still land within this window.
     NO_REDIS_TTL = 30.0
 
+    # Even WITH Redis, re-read the DB at least this often. Version bumps only
+    # happen on explicit invalidation; a rule changed by a path that misses it
+    # (queryset.update, shell, a refresh racing a commit) would otherwise stay
+    # stale until the next unrelated edit or a worker restart.
+    MAX_AGE = 60.0
+
+    # How long to wait before re-trying a failed Redis bootstrap.
+    REDIS_RETRY_SEC = 60.0
+
     def _needs_refresh(self, current_version: str) -> bool:
-        if self._local_version != current_version or not self._local_rules:
+        if self._local_version != current_version or not self._loaded:
             return True
-        return current_version == self._NO_VERSION_SENTINEL and (
-            time.time() - self._local_refreshed_at > self.NO_REDIS_TTL
-        )
+        age = time.time() - self._local_refreshed_at
+        if current_version == self._NO_VERSION_SENTINEL:
+            return age > self.NO_REDIS_TTL
+        return age > self.MAX_AGE
+
+    def _is_expired(self) -> bool:
+        """True when the loaded cache is past MAX_AGE and must be re-read from the DB."""
+        return self._loaded and (time.time() - self._local_refreshed_at > self.MAX_AGE)
 
     def _get_current_version(self) -> str:
         """Get current cache version from Redis or return sentinel value."""
@@ -329,8 +385,9 @@ class AlertRuleCache:
             current_version = self._get_current_version()
 
             if self._needs_refresh(current_version):
-                # Refresh from database
-                self._refresh_cache()
+                # Refresh from database (bypassing the shared Redis copy when
+                # the refresh is age-driven and the version is unchanged)
+                self._refresh_cache(force_db=self._local_version == current_version and self._is_expired())
 
             rules = self._local_rules
 
@@ -340,19 +397,25 @@ class AlertRuleCache:
 
         return rules
 
-    def _refresh_cache(self) -> None:
-        """Refresh the cache from database."""
+    def _refresh_cache(self, force_db: bool = False) -> None:
+        """Refresh the cache from database.
+
+        force_db skips the shared Redis copy (used for the MAX_AGE refresh,
+        where that copy is exactly the possibly-stale data being re-validated).
+        """
         from skyspy.models import AlertRule
 
         try:
             # Try to get from Redis first
-            if self.redis:
+            if self.redis and not force_db:
                 cached_data = self.redis.get(self.REDIS_KEY)
                 if cached_data:
                     try:
                         rules_data = json.loads(cached_data)
                         self._local_rules = [self._deserialize_rule(r) for r in rules_data]
                         self._local_version = self._get_current_version()
+                        self._local_refreshed_at = time.time()
+                        self._loaded = True
                         logger.debug(f"Loaded {len(self._local_rules)} rules from Redis cache")
                         # Build segmented indexes for O(1) lookup
                         self._build_segmented_indexes()
@@ -384,6 +447,7 @@ class AlertRuleCache:
                 self._local_version = self._NO_VERSION_SENTINEL
 
             self._local_refreshed_at = time.time()
+            self._loaded = True
             logger.debug(f"Refreshed rule cache with {len(self._local_rules)} rules")
 
             # Build segmented indexes for O(1) lookup
@@ -394,6 +458,11 @@ class AlertRuleCache:
             # Keep existing cache on error
             if not self._local_rules:
                 self._local_rules = []
+            if self._loaded:
+                # Back off the age-driven refresh so a DB outage doesn't turn
+                # into one failed query per aircraft; the stale-but-loaded
+                # rules keep serving until the next MAX_AGE attempt.
+                self._local_refreshed_at = time.time()
 
     def _serialize_rule(self, rule: CompiledRule) -> dict:
         """Serialize a CompiledRule for Redis storage."""
@@ -539,7 +608,7 @@ class AlertRuleCache:
             # Ensure cache is valid before accessing indexes
             current_version = self._get_current_version()
             if self._needs_refresh(current_version):
-                self._refresh_cache()
+                self._refresh_cache(force_db=self._local_version == current_version and self._is_expired())
 
             rules: list[CompiledRule] = []
 
@@ -572,6 +641,7 @@ class AlertRuleCache:
             self._local_version = ""
             self._local_refreshed_at = 0.0
             self._local_rules = []
+            self._loaded = False
             # Clear segmented indexes
             self._rules_by_icao = {}
             self._rules_by_squawk = {}
@@ -625,13 +695,17 @@ def _connect_signals():
     # invalidate on commit - otherwise a concurrent refresh can re-read the old
     # rows and pin stale rules under a fresh cache version.
 
-    @receiver(post_save, sender=AlertRule)
+    # weak=False: these receivers are closures local to this function; with the
+    # default weak reference they are garbage-collected as soon as it returns
+    # and the signal silently never fires. dispatch_uid keeps a repeat call
+    # (setup_signals is idempotent) from double-registering.
+    @receiver(post_save, sender=AlertRule, weak=False, dispatch_uid="skyspy_alert_rule_cache_save")
     def invalidate_on_save(sender, instance, **kwargs):
         """Invalidate cache when a rule is saved (after the transaction commits)."""
         transaction.on_commit(rule_cache.invalidate)
         logger.debug(f"Rule cache invalidation scheduled after save of rule {instance.id}")
 
-    @receiver(post_delete, sender=AlertRule)
+    @receiver(post_delete, sender=AlertRule, weak=False, dispatch_uid="skyspy_alert_rule_cache_delete")
     def invalidate_on_delete(sender, instance, **kwargs):
         """Invalidate cache when a rule is deleted (after the transaction commits)."""
         transaction.on_commit(rule_cache.invalidate)

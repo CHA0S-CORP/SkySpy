@@ -51,7 +51,7 @@ MAX_SEEN = 10000
 MAX_RATE_LIMIT_ENTRIES = 10000  # Max entries in rate limit dict
 
 
-def get_aircraft_info(icao_hex: str, include_photo: bool = True) -> dict | None:
+def get_aircraft_info(icao_hex: str, include_photo: bool = True, allow_external: bool = True) -> dict | None:
     """
     Get aircraft info with caching.
 
@@ -60,6 +60,11 @@ def get_aircraft_info(icao_hex: str, include_photo: bool = True) -> dict | None:
     2. Database cache
     3. In-memory databases
     4. External APIs (if rate limit allows)
+
+    ``allow_external=False`` stops after the local sources (no identity
+    gap-fill, no external waterfall). Use it on latency-sensitive paths such as
+    alert triggering, where a blocking HTTP round-trip per aircraft would stall
+    evaluation; the background fetch task fills the record in for next time.
 
     Returns dict with aircraft info or None if not found.
     """
@@ -82,9 +87,14 @@ def get_aircraft_info(icao_hex: str, include_photo: bool = True) -> dict | None:
             # Local (FAA) data supplies registration/owner but no manufacturer/
             # model. Gap-fill from the external-API path exactly once, then the
             # persisted record is returned as-is on every later read.
-            if _needs_identity(info) and not _identity_enriched(db_info) and _can_fetch_from_api(icao):
+            if allow_external and _needs_identity(info) and _identity_fill_due(db_info) and _can_fetch_from_api(icao):
+                # Seed provenance from the stored row: the serialized dict only
+                # has the joined ``source`` string, so without this the re-save
+                # below replaced "faa,adsbx" with just the gap-fill source (or
+                # with NULL when the gap-fill found nothing).
+                info["sources"] = _split_sources(db_info.source)
                 info, attempted = _gap_fill_identity(icao, info)
-                _save_to_database(icao, info, identity_enriched=attempted)
+                _save_to_database(icao, info, identity_enriched=attempted, identity_miss=not attempted)
             _update_cache(icao, info)
             return info
     except DatabaseError as e:
@@ -95,14 +105,14 @@ def get_aircraft_info(icao_hex: str, include_photo: bool = True) -> dict | None:
     if data:
         info = _normalize_external_data(icao, data)
         attempted = False
-        if _needs_identity(info) and _can_fetch_from_api(icao):
+        if allow_external and _needs_identity(info) and _can_fetch_from_api(icao):
             info, attempted = _gap_fill_identity(icao, info)
         _update_cache(icao, info)
         _save_to_database(icao, info, identity_enriched=attempted)
         return info
 
     # 4. Try external APIs (with rate limiting)
-    if _can_fetch_from_api(icao):
+    if allow_external and _can_fetch_from_api(icao):
         info = _fetch_from_external_apis(icao)
         if info:
             _update_cache(icao, info)
@@ -373,6 +383,35 @@ def _identity_enriched(db_info: AircraftInfo) -> bool:
     return bool((db_info.extra_data or {}).get("identity_enriched"))
 
 
+# A gap-fill that returns nothing is either "no source knows this airframe" or
+# "the sources were unreachable" — indistinguishable from here. Retrying forever
+# re-ran the whole external waterfall on every cache expiry for airframes nobody
+# knows; never retrying would turn a transient outage into a permanent miss. So
+# retry a bounded number of times, spaced out.
+_IDENTITY_MAX_MISSES = 5
+_IDENTITY_RETRY_SECONDS = 6 * 60 * 60
+
+
+def _identity_fill_due(db_info: AircraftInfo) -> bool:
+    """Whether an external identity gap-fill should be (re)attempted for a row."""
+    extra = db_info.extra_data or {}
+    if extra.get("identity_enriched"):
+        return False
+    try:
+        misses = int(extra.get("identity_misses") or 0)
+        last_miss = float(extra.get("identity_last_miss") or 0)
+    except (TypeError, ValueError):
+        return True
+    if misses >= _IDENTITY_MAX_MISSES:
+        return False
+    return time.time() - last_miss >= _IDENTITY_RETRY_SECONDS
+
+
+def _split_sources(source: str | None) -> list[str]:
+    """Stored comma-joined ``AircraftInfo.source`` -> list of source names."""
+    return [part for part in (p.strip() for p in (source or "").split(",")) if part and part != "failed"]
+
+
 def _gap_fill_identity(icao: str, info: dict) -> tuple[dict, bool]:
     """Fill missing manufacturer/model/type from the external-API sources.
 
@@ -610,12 +649,17 @@ def _serialize_db_info(info: AircraftInfo) -> dict:
     }
 
 
-def _save_to_database(icao: str, info: dict, identity_enriched: bool = False):
+def _save_to_database(icao: str, info: dict, identity_enriched: bool = False, identity_miss: bool = False):
     """Save aircraft info to database.
 
     ``identity_enriched=True`` records that the external-API identity gap-fill
     has run for this row, so the lookup is never repeated on later reads.
+    ``identity_miss=True`` records a gap-fill attempt that found nothing, so
+    retries are bounded and spaced (see ``_identity_fill_due``).
     """
+    # Provenance: prefer the ``sources`` list; a dict serialized from the DB only
+    # carries the joined ``source`` string, which must survive a re-save.
+    source = ",".join(info["sources"]) if info.get("sources") else (info.get("source") or None)
     try:
         obj, _ = AircraftInfo.objects.update_or_create(
             icao_hex=icao,
@@ -640,13 +684,23 @@ def _save_to_database(icao: str, info: dict, identity_enriched: bool = False):
                 "photo_page_link": info.get("photo_page_link"),
                 "photo_photographer": info.get("photo_photographer"),
                 "photo_source": info.get("photo_source"),
-                "source": ",".join(info.get("sources", [])) if info.get("sources") else None,
+                "source": source,
                 "fetch_failed": False,
             },
         )
         if identity_enriched and not (obj.extra_data or {}).get("identity_enriched"):
             extra = dict(obj.extra_data or {})
             extra["identity_enriched"] = True
+            obj.extra_data = extra
+            obj.save(update_fields=["extra_data", "updated_at"])
+        elif identity_miss and not identity_enriched:
+            extra = dict(obj.extra_data or {})
+            try:
+                misses = int(extra.get("identity_misses") or 0)
+            except (TypeError, ValueError):
+                misses = 0
+            extra["identity_misses"] = misses + 1
+            extra["identity_last_miss"] = time.time()
             obj.extra_data = extra
             obj.save(update_fields=["extra_data", "updated_at"])
     except DatabaseError as e:

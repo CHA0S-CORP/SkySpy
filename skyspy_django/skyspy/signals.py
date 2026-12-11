@@ -19,7 +19,11 @@ def _connect_signals():
     from skyspy.models import AircraftSession, AlertRule
 
     # Alert-related cache invalidation
-    @receiver([post_save, post_delete], sender=AlertRule)
+    # weak=False: these receivers are local closures. With the default weak
+    # reference they were garbage-collected as soon as this function returned,
+    # so the invalidation silently never ran. dispatch_uid keeps a repeat call
+    # from registering them twice.
+    @receiver([post_save, post_delete], sender=AlertRule, weak=False, dispatch_uid="skyspy.invalidate_alert_cache")
     def invalidate_alert_cache(sender, instance, **kwargs):
         """Invalidate alert-related caches when rules change."""
         cache.delete("alert_rules_active")
@@ -27,7 +31,7 @@ def _connect_signals():
         logger.debug(f"Invalidated alert cache for rule {instance.id}")
 
     # Session stats cache invalidation
-    @receiver(post_save, sender=AircraftSession)
+    @receiver(post_save, sender=AircraftSession, weak=False, dispatch_uid="skyspy.invalidate_session_stats_cache")
     def invalidate_session_stats_cache(sender, instance, created, **kwargs):
         """Invalidate stats cache when new sessions are created."""
         if created:

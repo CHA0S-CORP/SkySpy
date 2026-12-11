@@ -8,7 +8,6 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/skyspy/skyspy-go/internal/app"
-	"github.com/skyspy/skyspy-go/internal/auth"
 	"github.com/skyspy/skyspy-go/internal/config"
 	"github.com/skyspy/skyspy-go/internal/theme"
 	"github.com/spf13/cobra"
@@ -37,10 +36,14 @@ Interactive radar with overlays, VU meters, spectrum, and themes.
 Settings saved to ~/.config/skyspy/settings.json
 
 Authentication:
-  skyspy login                    Authenticate with OIDC
+  skyspy --api-key sk_xxx         Use API key authentication (or SKYSPY_API_KEY)
+  skyspy login                    Sign in with a username and password
   skyspy logout                   Clear stored credentials
   skyspy auth status              Show auth status
-  skyspy --api-key sk_xxx         Use API key authentication
+
+Connection:
+  --host / --port                 Server address (default localhost:8000)
+  --tls                           Use https:// and wss:// (default: plain HTTP)
 
 Export:
   [P] Screenshot (HTML)           Export view as styled HTML
@@ -62,6 +65,8 @@ func SetupCommands() {
 	// Global flags (available to all commands)
 	rootCmd.PersistentFlags().StringVar(&host, "host", "", "Server hostname")
 	rootCmd.PersistentFlags().IntVar(&port, "port", 0, "Server port")
+	rootCmd.PersistentFlags().BoolVar(&useTLS, "tls", false, "Connect with TLS (https:// and wss://)")
+	rootCmd.PersistentFlags().StringVar(&apiKey, "api-key", "", "API key for authentication (or use SKYSPY_API_KEY env)")
 
 	// Root command flags
 	rootCmd.Flags().Float64Var(&lat, "lat", 0, "Receiver latitude")
@@ -70,7 +75,6 @@ func SetupCommands() {
 	rootCmd.Flags().StringVar(&themeName, "theme", "", "Color theme")
 	rootCmd.Flags().StringSliceVar(&overlays, "overlay", []string{}, "Load overlay file (GeoJSON/Shapefile)")
 	rootCmd.Flags().BoolVar(&listThemes, "list-themes", false, "List available themes")
-	rootCmd.Flags().StringVar(&apiKey, "api-key", "", "API key for authentication (or use SKYSPY_API_KEY env)")
 	rootCmd.Flags().StringVar(&exportDir, "export-dir", "", "Directory for export files (default: current directory)")
 	rootCmd.Flags().BoolVar(&noAudio, "no-audio", false, "Disable audio alerts")
 
@@ -121,13 +125,11 @@ func run(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Apply command line overrides
-	if host != "" {
-		cfg.Connection.Host = host
-	}
-	if port != 0 {
-		cfg.Connection.Port = port
-	}
+	// Apply command line overrides. Connection, position, range, audio and
+	// overlay flags apply to this session only - they are not written back
+	// to settings.json on exit.
+	cfg.BeginSessionOverrides()
+	applyConnectionFlags(cmd, cfg)
 	if lat != 0 {
 		cfg.Connection.ReceiverLat = lat
 	}
@@ -149,13 +151,22 @@ func run(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Add command-line overlays
+	// Add command-line overlays (skipping ones already configured, so a
+	// repeated --overlay doesn't load the same file twice)
+	configured := make(map[string]bool, len(cfg.Overlays.Overlays))
+	for _, ov := range cfg.Overlays.Overlays {
+		configured[ov.Path] = true
+	}
 	for _, ov := range overlays {
 		absPath, absErr := filepath.Abs(ov)
 		if absErr != nil {
 			absPath = ov
 		}
+		if configured[absPath] {
+			continue
+		}
 		if _, statErr := os.Stat(absPath); statErr == nil {
+			configured[absPath] = true
 			cfg.Overlays.Overlays = append(cfg.Overlays.Overlays, config.OverlayConfig{
 				Path:    absPath,
 				Enabled: true,
@@ -163,26 +174,30 @@ func run(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Check authentication
-	authMgr, err := auth.NewManager(cfg.Connection.Host, cfg.Connection.Port)
+	// --no-audio: applied to the config the alert player reads, as a
+	// session-only override.
+	if noAudio {
+		cfg.Audio.Enabled = false
+	}
+	cfg.EndSessionOverrides()
+
+	// Check authentication (applies --api-key / SKYSPY_API_KEY)
+	authMgr, err := newAuthManager(cfg)
 	if err != nil {
 		fmt.Printf("⚠ Warning: Could not connect to server for auth check: %v\n", err)
-	}
-
-	// Set API key if provided
-	if authMgr != nil && apiKey != "" {
-		authMgr.SetAPIKey(apiKey)
 	}
 
 	// Check if authentication is required
 	if authMgr != nil && authMgr.RequiresAuth() && !authMgr.IsAuthenticated() {
 		authCfg := authMgr.GetAuthConfig()
 		fmt.Printf("⚠ Server requires authentication\n")
-		if authCfg.OIDCEnabled {
-			fmt.Printf("  Run 'skyspy login' to authenticate with %s\n", authCfg.OIDCProviderName)
+		if authCfg.LocalAuthEnabled {
+			fmt.Printf("  Run 'skyspy login' to sign in with a username and password\n")
 		}
-		if authCfg.APIKeyEnabled {
-			fmt.Printf("  Or use --api-key <key> for API key authentication\n")
+		fmt.Printf("  Use --api-key <key> (or SKYSPY_API_KEY) for API key authentication\n")
+		if authCfg.OIDCEnabled && !authCfg.LocalAuthEnabled {
+			fmt.Printf("  (%s single sign-on is only available in the web UI; create an API key there)\n",
+				providerLabel(authCfg.OIDCProviderName))
 		}
 		fmt.Println()
 		return fmt.Errorf("authentication required")
@@ -206,15 +221,10 @@ func run(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	fmt.Printf("  Connecting to %s:%d...\n\n", cfg.Connection.Host, cfg.Connection.Port)
+	fmt.Printf("  Connecting to %s...\n\n", serverURL(cfg))
 
 	// Create and run the Bubble Tea program
 	model := app.NewModelWithAuth(cfg, authMgr)
-
-	// Disable audio if --no-audio flag is set
-	if noAudio {
-		model.SetAudioEnabled(false)
-	}
 
 	p := tea.NewProgram(model,
 		tea.WithAltScreen(),

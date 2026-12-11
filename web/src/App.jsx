@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { authFetch } from './lib/tokenRefresh';
 import './styles/index.css';
 
 // Layout components
@@ -184,7 +185,7 @@ export default function App() {
         }
       } else {
         try {
-          const res = await fetch(`${config.apiBaseUrl}/api/v1/system/status`);
+          const res = await authFetch(`${config.apiBaseUrl}/api/v1/system/status`);
           const data = await safeJson(res);
           if (data) setStatus(normalizeStatus(data));
         } catch (err) {
@@ -216,7 +217,7 @@ export default function App() {
 
       // HTTP fallback - use system status endpoint
       try {
-        const res = await fetch(`${config.apiBaseUrl}/api/v1/system/status`);
+        const res = await authFetch(`${config.apiBaseUrl}/api/v1/system/status`);
         const data = await safeJson(res);
         if (data) setOnlineUsers(data.websocket_connections || data.subscribers || 0);
       } catch (err) {
@@ -270,7 +271,7 @@ export default function App() {
         // cache. A misconfigured backend can hand back a 301 permanent redirect,
         // which browsers cache stickily and keep replaying even after it's fixed —
         // poisoning the tail→hex resolution so the airframe page can't open.
-        const res = await fetch(
+        const res = await authFetch(
           `${currentApiBaseUrl}/api/v1/airframes/registration/${encodeURIComponent(tail)}/`,
           { cache: 'no-store' }
         );
@@ -514,7 +515,9 @@ export default function App() {
             <SafetyEventPage
               eventId={hashParams.id}
               apiBase={config.apiBaseUrl}
-              onClose={() => window.history.back()}
+              // One navigation only: the page used to set the hash AND call
+              // history.back(), which popped straight back onto the event.
+              onClose={() => setActiveTab('history', { data: 'safety' })}
               onSelectAircraft={(hex) => setActiveTab('airframe', { icao: hex })}
               wsRequest={wsRequest}
               wsConnected={isReady}

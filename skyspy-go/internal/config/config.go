@@ -84,8 +84,12 @@ type FilterSettings struct {
 
 // ConnectionSettings contains server connection options
 type ConnectionSettings struct {
-	Host           string  `json:"host"`
-	Port           int     `json:"port"`
+	Host string `json:"host"`
+	Port int    `json:"port"`
+	// TLS selects https:// and wss:// for every connection to the server
+	// (certificates are always verified). Off by default so a local dev
+	// server on plain HTTP works out of the box.
+	TLS            bool    `json:"tls"`
 	ReceiverLat    float64 `json:"receiver_lat"`
 	ReceiverLon    float64 `json:"receiver_lon"`
 	AutoReconnect  bool    `json:"auto_reconnect"`
@@ -199,6 +203,101 @@ type Config struct {
 	Alerts      AlertSettings      `json:"alerts"`
 	Airband     AirbandSettings    `json:"airband"`
 	RecentHosts []string           `json:"recent_hosts"`
+
+	// Session-override tracking (see BeginSessionOverrides). Unexported, so
+	// never serialized.
+	sessionBase    *Config
+	sessionApplied *Config
+}
+
+// clone returns a deep copy of the persisted (exported) settings.
+func (c *Config) clone() *Config {
+	data, err := json.Marshal(c)
+	if err != nil {
+		return nil
+	}
+	out := &Config{}
+	if err := json.Unmarshal(data, out); err != nil {
+		return nil
+	}
+	return out
+}
+
+// BeginSessionOverrides snapshots the settings as loaded from disk. Call it
+// before applying command-line flags, then EndSessionOverrides afterwards.
+// Save then keeps one-off flag values (--host, --port, --tls, --lat, --lon,
+// --range, --no-audio, --overlay) out of settings.json, while anything the
+// user changes inside the app is still persisted.
+func (c *Config) BeginSessionOverrides() {
+	c.sessionBase = c.clone()
+	c.sessionApplied = nil
+}
+
+// EndSessionOverrides snapshots the settings after command-line flags were
+// applied. See BeginSessionOverrides.
+func (c *Config) EndSessionOverrides() {
+	if c.sessionBase != nil {
+		c.sessionApplied = c.clone()
+	}
+}
+
+// persistable returns what should be written to disk: the config itself, or -
+// when session overrides are active - a copy in which every overridable
+// setting that still holds its command-line value is reverted to the value it
+// had on disk.
+func (c *Config) persistable() *Config {
+	base, applied := c.sessionBase, c.sessionApplied
+	if base == nil || applied == nil {
+		return c
+	}
+	out := c.clone()
+	if out == nil {
+		return c
+	}
+
+	if out.Connection.Host == applied.Connection.Host {
+		out.Connection.Host = base.Connection.Host
+	}
+	if out.Connection.Port == applied.Connection.Port {
+		out.Connection.Port = base.Connection.Port
+	}
+	if out.Connection.TLS == applied.Connection.TLS {
+		out.Connection.TLS = base.Connection.TLS
+	}
+	if out.Connection.ReceiverLat == applied.Connection.ReceiverLat {
+		out.Connection.ReceiverLat = base.Connection.ReceiverLat
+	}
+	if out.Connection.ReceiverLon == applied.Connection.ReceiverLon {
+		out.Connection.ReceiverLon = base.Connection.ReceiverLon
+	}
+	if out.Radar.DefaultRange == applied.Radar.DefaultRange {
+		out.Radar.DefaultRange = base.Radar.DefaultRange
+	}
+	if out.Audio.Enabled == applied.Audio.Enabled {
+		out.Audio.Enabled = base.Audio.Enabled
+	}
+
+	// Drop overlays that only exist because of --overlay.
+	onDisk := make(map[string]bool, len(base.Overlays.Overlays))
+	for _, ov := range base.Overlays.Overlays {
+		onDisk[ov.Path] = true
+	}
+	fromFlags := make(map[string]bool)
+	for _, ov := range applied.Overlays.Overlays {
+		if !onDisk[ov.Path] {
+			fromFlags[ov.Path] = true
+		}
+	}
+	if len(fromFlags) > 0 {
+		kept := make([]OverlayConfig, 0, len(out.Overlays.Overlays))
+		for _, ov := range out.Overlays.Overlays {
+			if !fromFlags[ov.Path] {
+				kept = append(kept, ov)
+			}
+		}
+		out.Overlays.Overlays = kept
+	}
+	return out
 }
 
 // DefaultConfig returns a new Config with default values
@@ -311,7 +410,7 @@ func Save(config *Config) error {
 		return err
 	}
 
-	data, err := json.MarshalIndent(config, "", "  ")
+	data, err := json.MarshalIndent(config.persistable(), "", "  ")
 	if err != nil {
 		return err
 	}

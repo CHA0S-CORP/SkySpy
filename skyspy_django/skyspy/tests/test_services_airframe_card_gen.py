@@ -359,3 +359,114 @@ def test_type_cards_endpoint_shape(api_client):
     assert novl["generated"] is True
     assert novl["mfr"] == "Acme"
     assert novl["shape"]["mount"] == "aft"
+
+
+# --------------------------------------------------------------------------- #
+# Regressions: failed cards retry, NaN/strict-bool validation, no thumb upscaling
+# --------------------------------------------------------------------------- #
+@pytest.mark.django_db
+def test_discover_retries_types_whose_last_generation_failed():
+    # One unparseable LLM reply stores a "failed" row; it must stay a candidate.
+    AircraftSession.objects.create(icao_hex="FFF001")
+    AircraftInfo.objects.create(icao_hex="FFF001", type_code="RTRY", manufacturer="Acme")
+    AirframeTypeCard.objects.create(type_code="RTRY", status=AirframeTypeCard.STATUS_FAILED)
+
+    found = {c["type_code"] for c in gen.discover_new_types(limit=10, min_tails=1)}
+    assert "RTRY" in found
+
+
+@pytest.mark.django_db
+def test_on_demand_task_regenerates_over_a_failed_card():
+    from skyspy.tasks.airframe_cards import generate_airframe_type_card
+
+    AirframeTypeCard.objects.create(type_code="RTRY", status=AirframeTypeCard.STATUS_FAILED)
+    payload = {"known": True, "name": "Retry 1", "category": "ga", "archetype": "ga_single_high", "confidence": 0.8}
+    with (
+        patch.object(gen.llm_client, "is_available", return_value=True),
+        patch.object(gen.llm_client, "complete", return_value=_fake_llm(payload)),
+        patch.object(gen.web_search, "is_enabled", return_value=False),
+    ):
+        result = generate_airframe_type_card("RTRY")
+    assert result == {"status": "generated", "type_code": "RTRY"}
+    assert AirframeTypeCard.objects.get(type_code="RTRY").name == "Retry 1"
+
+
+@pytest.mark.django_db
+def test_on_demand_task_still_skips_a_real_card():
+    from skyspy.tasks.airframe_cards import generate_airframe_type_card
+
+    AirframeTypeCard.objects.create(type_code="DONE", status=AirframeTypeCard.STATUS_GENERATED)
+    with patch.object(gen, "generate_card") as generate:
+        assert generate_airframe_type_card("DONE") == {"status": "exists", "type_code": "DONE"}
+    generate.assert_not_called()
+
+
+def test_num_rejects_nan_infinity_and_bools():
+    assert gen._num(float("nan"), 1, 120) is None
+    assert gen._num("NaN", 1, 120) is None
+    assert gen._num(float("inf")) is None
+    assert gen._num(float("-inf")) is None
+    assert gen._num(True, 0, 1) is None
+    assert gen._num("37.6", 1, 120) == 37.6
+
+
+@pytest.mark.django_db
+def test_generate_card_survives_nan_fields():
+    # json.loads accepts bare NaN; it must not reach a float column / int().
+    content = (
+        '{"known": true, "name": "X", "category": "ga", "archetype": "ga_single_high", '
+        '"length_m": NaN, "first_flight": NaN, "confidence": NaN, "cruise_kt": 120}'
+    )
+    with (
+        patch.object(gen.llm_client, "is_available", return_value=True),
+        patch.object(gen.llm_client, "complete", return_value={"content": content}),
+        patch.object(gen.web_search, "is_enabled", return_value=False),
+    ):
+        card = gen.generate_card("XYZ1")
+    assert card["length_m"] is None
+    assert card["first_flight"] is None
+    assert card["confidence"] is None
+    assert card["cruise_kt"] == 120
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(True, True), (False, False), ("false", False), ("False", False), ("no", False), ("true", True), (None, True)],
+)
+def test_as_bool_parses_llm_strings_strictly(value, expected):
+    assert gen._as_bool(value, default=True) is expected
+
+
+@pytest.mark.django_db
+def test_generate_card_string_false_known_is_a_stub():
+    payload = {"known": "false", "name": "Mystery", "category": "ga", "confidence": 0.9}
+    with (
+        patch.object(gen.llm_client, "is_available", return_value=True),
+        patch.object(gen.llm_client, "complete", return_value=_fake_llm(payload)),
+        patch.object(gen.web_search, "is_enabled", return_value=False),
+    ):
+        card = gen.generate_card("XYZ1")
+    assert card["status"] == "stub"
+
+
+def _summary_with_original(width):
+    return {
+        "title": "Tiny Plane",
+        "extract": "A small aircraft.",
+        "content_urls": {"desktop": {"page": "https://en.wikipedia.org/wiki/Tiny_Plane"}},
+        "thumbnail": {"source": "https://upload.wikimedia.org/x/thumb/Tiny.jpg/330px-Tiny.jpg"},
+        "originalimage": {"source": "https://upload.wikimedia.org/x/Tiny.jpg", "width": width},
+    }
+
+
+def test_wikipedia_summary_never_upscales_a_small_original():
+    # Wikimedia refuses thumbnails wider than the source — use the original as-is.
+    with patch.object(web_search.http_client, "get_json", return_value=_summary_with_original(640)):
+        page = web_search._wikipedia_summary("Tiny Plane")
+    assert page["image"] == "https://upload.wikimedia.org/x/Tiny.jpg"
+
+
+def test_wikipedia_summary_downscales_a_large_original():
+    with patch.object(web_search.http_client, "get_json", return_value=_summary_with_original(4000)):
+        page = web_search._wikipedia_summary("Tiny Plane")
+    assert "/960px-" in page["image"]

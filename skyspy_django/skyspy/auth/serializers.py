@@ -4,7 +4,9 @@ Serializers for authentication and user management.
 
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
+from django.db import transaction
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
 from skyspy.models.auth import (
@@ -16,6 +18,49 @@ from skyspy.models.auth import (
     SkyspyUser,
     UserRole,
 )
+
+
+def user_permissions(user) -> set:
+    """Permissions the user actually holds (superuser => everything)."""
+    if user.is_superuser:
+        return set(ALL_PERMISSIONS)
+    try:
+        return set(user.skyspy_profile.get_all_permissions())
+    except (SkyspyUser.DoesNotExist, AttributeError):
+        return set()
+
+
+def can_grant_role(request_user, role) -> bool:
+    """Whether ``request_user`` may assign (or remove) ``role`` on someone.
+
+    Blocks privilege escalation: a non-superuser can never touch ``superadmin``,
+    and can only grant a role whose permission set is a SUBSET of the perms they
+    already hold (so an admin cannot hand out a role carrying ``users.delete`` /
+    ``roles.create`` etc. that they lack themselves). Shared by every
+    role-assignment path (UserRoleViewSet, UserViewSet.assign_role/remove_role,
+    and the user create/update serializers).
+    """
+    if not request_user or not request_user.is_authenticated:
+        return False
+    if request_user.is_superuser:
+        return True
+    if role.name == "superadmin":
+        return False
+    return set(role.permissions or []).issubset(user_permissions(request_user))
+
+
+def outranks(request_user, target_user) -> bool:
+    """True when ``target_user`` holds privileges ``request_user`` lacks.
+
+    A non-superuser must not edit (password/email/active/roles) an account that
+    is a superuser or that holds permissions beyond their own — otherwise
+    ``users.edit`` alone is an account-takeover path to superuser.
+    """
+    if request_user.is_superuser:
+        return False
+    if target_user.is_superuser:
+        return True
+    return not user_permissions(target_user).issubset(user_permissions(request_user))
 
 
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
@@ -127,7 +172,21 @@ class UserProfileSerializer(serializers.ModelSerializer):
         return [ur.role.name for ur in obj.user.user_roles.all()]
 
 
-class UserCreateSerializer(serializers.ModelSerializer):
+class _AssignerMixin:
+    """Records who granted a role.
+
+    ``assigned_by IS NULL`` means "system-assigned" — the OIDC backend revokes
+    such roles when the IdP stops granting them, so a role an admin assigns by
+    hand must carry the admin, or the next SSO login would strip it.
+    """
+
+    def _assigner(self):
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        return user if user is not None and user.is_authenticated else None
+
+
+class UserCreateSerializer(_AssignerMixin, serializers.ModelSerializer):
     """Serializer for creating new users."""
 
     username = serializers.CharField()
@@ -160,25 +219,11 @@ class UserCreateSerializer(serializers.ModelSerializer):
         return value
 
     def _can_assign_role(self, role):
-        """Check if the requesting user can assign this role."""
+        """Check if the requesting user can assign this role (subset rule)."""
         request = self.context.get("request")
         if not request or not request.user:
             return False
-
-        # Superusers can assign any role
-        if request.user.is_superuser:
-            return True
-
-        # Non-superusers cannot assign the superadmin role
-        if role.name == "superadmin":
-            return False
-
-        # Check if the requesting user has the users.create permission
-        try:
-            profile = request.user.skyspy_profile
-            return profile.has_permission("users.create")
-        except (SkyspyUser.DoesNotExist, AttributeError):
-            return False
+        return can_grant_role(request.user, role)
 
     def create(self, validated_data):
         import secrets
@@ -205,7 +250,7 @@ class UserCreateSerializer(serializers.ModelSerializer):
                 role = Role.objects.get(name=role_name)
                 # Check if the requesting user can assign this role
                 if self._can_assign_role(role):
-                    UserRole.objects.create(user=user, role=role)
+                    UserRole.objects.create(user=user, role=role, assigned_by=self._assigner())
             except Role.DoesNotExist:
                 pass
 
@@ -215,14 +260,14 @@ class UserCreateSerializer(serializers.ModelSerializer):
                 role = Role.objects.get(id=role_id)
                 # Check if the requesting user can assign this role and assignment doesn't exist
                 if self._can_assign_role(role) and not UserRole.objects.filter(user=user, role=role).exists():
-                    UserRole.objects.create(user=user, role=role)
+                    UserRole.objects.create(user=user, role=role, assigned_by=self._assigner())
             except Role.DoesNotExist:
                 pass
 
         return user
 
 
-class UserUpdateSerializer(serializers.ModelSerializer):
+class UserUpdateSerializer(_AssignerMixin, serializers.ModelSerializer):
     """Serializer for updating users."""
 
     username = serializers.CharField(source="user.username", required=False)
@@ -266,27 +311,18 @@ class UserUpdateSerializer(serializers.ModelSerializer):
         return attrs
 
     def _can_assign_role(self, role):
-        """Check if the requesting user can assign this role."""
+        """Check if the requesting user can assign this role (subset rule)."""
         request = self.context.get("request")
         if not request or not request.user:
             return False
+        return can_grant_role(request.user, role)
 
-        # Superusers can assign any role
-        if request.user.is_superuser:
-            return True
-
-        # Non-superusers cannot assign the superadmin role
-        if role.name == "superadmin":
-            return False
-
-        # Check if the requesting user has the users.edit permission
-        try:
-            profile = request.user.skyspy_profile
-            return profile.has_permission("users.edit")
-        except (SkyspyUser.DoesNotExist, AttributeError):
-            return False
-
+    @transaction.atomic
     def update(self, instance, validated_data):
+        request = self.context.get("request")
+        if request is not None and outranks(request.user, instance.user):
+            raise PermissionDenied("You cannot modify an account with more privileges than your own")
+
         # Handle nested user fields
         user_data = {}
         if "user" in validated_data:
@@ -319,19 +355,24 @@ class UserUpdateSerializer(serializers.ModelSerializer):
             setattr(instance, attr, value)
         instance.save()
 
-        # Update roles if provided
+        # Update roles if provided. The caller may only add OR remove roles they
+        # could grant themselves: roles outside that set are left untouched (so
+        # an admin can't strip a superadmin's role by PUTting a shorter list) and
+        # a request to add one is refused outright instead of silently dropped.
         if roles is not None:
-            # Remove existing roles
-            UserRole.objects.filter(user=user).delete()
-            # Add new roles (with permission check)
-            for role_name in roles:
-                try:
-                    role = Role.objects.get(name=role_name)
-                    # Check if the requesting user can assign this role
-                    if self._can_assign_role(role):
-                        UserRole.objects.create(user=user, role=role)
-                except Role.DoesNotExist:
-                    pass
+            wanted = set(roles)
+            requested = {r.name: r for r in Role.objects.filter(name__in=wanted)}
+            denied = [name for name, role in requested.items() if not self._can_assign_role(role)]
+            current = {ur.role.name: ur for ur in UserRole.objects.filter(user=user).select_related("role")}
+            denied_new = [name for name in denied if name not in current]
+            if denied_new:
+                raise PermissionDenied(f"You cannot assign these roles: {', '.join(sorted(denied_new))}")
+            for name, user_role in current.items():
+                if name not in wanted and self._can_assign_role(user_role.role):
+                    user_role.delete()
+            for name, role in requested.items():
+                if name not in current:
+                    UserRole.objects.create(user=user, role=role, assigned_by=self._assigner())
 
         return instance
 
@@ -424,6 +465,20 @@ class APIKeySerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "user_id", "key", "key_prefix", "last_used_at", "created_at"]
 
+    def validate_scopes(self, value):
+        """Scopes must be real permissions and never exceed the key owner's own."""
+        if not isinstance(value, list):
+            raise serializers.ValidationError("scopes must be a list")
+        invalid = [s for s in value if s not in ALL_PERMISSIONS]
+        if invalid:
+            raise serializers.ValidationError(f"Invalid scopes: {', '.join(map(str, invalid))}")
+        owner = getattr(self.instance, "user", None)
+        if owner is not None and not owner.is_superuser:
+            excess = [s for s in value if s not in user_permissions(owner)]
+            if excess:
+                raise serializers.ValidationError(f"Scopes exceed the user's permissions: {', '.join(excess)}")
+        return value
+
 
 class APIKeyCreateSerializer(serializers.Serializer):
     """Serializer for creating API keys."""
@@ -450,9 +505,30 @@ class APIKeyCreateSerializer(serializers.Serializer):
         return value
 
     def create(self, validated_data):
+        requesting_user = self.context["request"].user
+
         # Use provided user_id or fall back to request user
         user_id = validated_data.pop("user_id", None)
-        user = User.objects.get(id=user_id) if user_id else self.context["request"].user
+        user = User.objects.get(id=user_id) if user_id else requesting_user
+
+        # A key authenticates AS its owning user (inheriting that user's perms,
+        # incl. superuser bypass). Only a superuser may mint a key bound to
+        # another account — otherwise `users.view` alone would let an admin issue
+        # itself a superuser-scoped key.
+        if user != requesting_user and not requesting_user.is_superuser:
+            raise PermissionDenied("Cannot create an API key for another user")
+
+        # Clamp scopes to the OWNING user's actual permissions so a key can never
+        # exceed them (empty scopes = all of the owner's perms, already bounded).
+        scopes = validated_data.get("scopes", [])
+        if scopes and not user.is_superuser:
+            try:
+                allowed = set(user.skyspy_profile.get_all_permissions())
+            except (SkyspyUser.DoesNotExist, AttributeError):
+                allowed = set()
+            excess = [s for s in scopes if s not in allowed]
+            if excess:
+                raise PermissionDenied(f"Scopes exceed the user's permissions: {', '.join(excess)}")
 
         # Generate key
         key, key_hash, key_prefix = APIKey.generate_key()

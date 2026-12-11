@@ -1,5 +1,7 @@
 import React, { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { authFetch } from '../../../../lib/tokenRefresh';
+import { reportAuthDenied } from '../../../../lib/authedJson';
 import { Icon } from '../../primitives';
 import { useHashParamState, boolParam } from '../../../../hooks/useHashParamState';
 import {
@@ -81,8 +83,11 @@ export function StatsScreen({
     queryKey: ['v2-stats-sessions', apiBase, hours],
     queryFn: async () => {
       try {
-        const res = await fetch(`${apiBase}/api/v1/sessions?hours=${hours}&limit=500`);
-        if (!res.ok) return [];
+        const res = await authFetch(`${apiBase}/api/v1/sessions?hours=${hours}&limit=500`);
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) reportAuthDenied(res.status, res.url);
+          return [];
+        }
         const data = await res.json();
         return data.sessions || data.results || (Array.isArray(data) ? data : []);
       } catch {
@@ -96,8 +101,11 @@ export function StatsScreen({
     refetchInterval: 60000,
     queryFn: async () => {
       try {
-        const res = await fetch(`${apiBase}/api/v1/safety/events/?hours=${hours}&limit=500`);
-        if (!res.ok) return [];
+        const res = await authFetch(`${apiBase}/api/v1/safety/events/?hours=${hours}&limit=500`);
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) reportAuthDenied(res.status, res.url);
+          return [];
+        }
         const data = await res.json();
         return data.events || data.results || (Array.isArray(data) ? data : []);
       } catch {
@@ -111,8 +119,11 @@ export function StatsScreen({
     queryKey: ['v2-stats-tracking-quality', apiBase, hours],
     queryFn: async () => {
       try {
-        const res = await fetch(`${apiBase}/api/v1/stats/tracking-quality/?hours=${hours}`);
-        if (!res.ok) return null;
+        const res = await authFetch(`${apiBase}/api/v1/stats/tracking-quality/?hours=${hours}`);
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) reportAuthDenied(res.status, res.url);
+          return null;
+        }
         return await res.json();
       } catch {
         return null;
@@ -125,8 +136,13 @@ export function StatsScreen({
     queryKey: ['v2-stats-coverage-gaps', apiBase, hours],
     queryFn: async () => {
       try {
-        const res = await fetch(`${apiBase}/api/v1/stats/tracking-quality/gaps/?hours=${hours}`);
-        if (!res.ok) return null;
+        const res = await authFetch(
+          `${apiBase}/api/v1/stats/tracking-quality/gaps/?hours=${hours}`
+        );
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) reportAuthDenied(res.status, res.url);
+          return null;
+        }
         return await res.json();
       } catch {
         return null;
@@ -139,10 +155,13 @@ export function StatsScreen({
     queryKey: ['v2-stats-aircraft-types', apiBase, hours],
     queryFn: async () => {
       try {
-        const res = await fetch(
+        const res = await authFetch(
           `${apiBase}/api/v1/stats/flight-patterns/aircraft-types/?hours=${hours}`
         );
-        if (!res.ok) return [];
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) reportAuthDenied(res.status, res.url);
+          return [];
+        }
         const data = await res.json();
         return data.aircraft_types || (Array.isArray(data) ? data : []);
       } catch {

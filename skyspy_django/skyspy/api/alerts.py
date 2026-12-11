@@ -6,7 +6,7 @@ import logging
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import transaction
+from django.db import DatabaseError, transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
@@ -19,7 +19,7 @@ from skyspy.api.params import parse_int
 from skyspy.api.throttles import AlertWriteRateThrottle
 from skyspy.auth.authentication import APIKeyAuthentication, OptionalJWTAuthentication
 from skyspy.auth.permissions import CanAccessAlert, IsOwnerOrAdmin
-from skyspy.models import AlertAggregate, AlertHistory, AlertRule, AlertSubscription
+from skyspy.models import AlertAggregate, AlertHistory, AlertRule, AlertSubscription, NotificationChannel
 from skyspy.serializers.alerts import (
     AlertAggregateSerializer,
     AlertHistorySerializer,
@@ -132,17 +132,16 @@ class AlertRuleViewSet(viewsets.ModelViewSet):
         if request is not None and hasattr(request, "_manage_all_permission"):
             return request._manage_all_permission
 
-        # Check if user has admin/superadmin role or explicit permission
-        from skyspy.models.auth import UserRole
-
-        user_roles = UserRole.objects.filter(user=user).select_related("role")
-        result = False
-        for user_role in user_roles:
-            permissions = user_role.role.permissions or []
-            role_name = user_role.role.name.lower()
-            if "alerts.manage_all" in permissions or role_name in ("admin", "superadmin"):
-                result = True
-                break
+        # Go through the profile so role EXPIRY and the role's CURRENT permission
+        # set are honored (the old role-name check kept granting manage_all to an
+        # expired or retuned "admin" role).
+        if user.is_superuser:
+            result = True
+        else:
+            try:
+                result = bool(user.skyspy_profile.has_permission("alerts.manage_all"))
+            except (AttributeError, DatabaseError):
+                result = False
 
         # Cache the result on the request object
         if request is not None:
@@ -159,6 +158,50 @@ class AlertRuleViewSet(viewsets.ModelViewSet):
         from skyspy.models.auth import UserRole
 
         return UserRole.objects.filter(user=user, role__name="superadmin").exists()
+
+    def _foreign_channel_ids(self, raw_ids, rule=None):
+        """Channel ids in ``raw_ids`` the caller may NOT attach to a rule.
+
+        A rule delivers through its channels, so attaching someone else's
+        private channel would push this user's alerts through the victim's
+        webhook/SMTP/Discord. Mirrors NotificationChannelViewSet visibility:
+        own + global (authenticated), global + owner-less (anonymous public
+        mode), everything for superusers / alerts.manage_all / DEV_MODE. Ids
+        already attached to ``rule`` are kept so an edit can echo them back.
+        """
+        if not isinstance(raw_ids, (list, tuple)):
+            return []
+        ids = set()
+        for raw in raw_ids:
+            try:
+                ids.add(int(raw))
+            except (ValueError, TypeError):
+                continue  # the serializer rejects non-integers itself
+        if not ids:
+            return []
+        user = self.request.user
+        if getattr(settings, "DEV_MODE", False):
+            allowed = NotificationChannel.objects.filter(id__in=ids)
+        elif user.is_authenticated:
+            if user.is_superuser or self._user_has_manage_all_permission(user):
+                allowed = NotificationChannel.objects.filter(id__in=ids)
+            else:
+                allowed = NotificationChannel.objects.filter(Q(owner=user) | Q(is_global=True), id__in=ids)
+        else:
+            allowed = NotificationChannel.objects.filter(Q(is_global=True) | Q(owner__isnull=True), id__in=ids)
+        ok = set(allowed.values_list("id", flat=True))
+        if rule is not None:
+            ok |= set(rule.notification_channels.values_list("id", flat=True))
+        return sorted(ids - ok)
+
+    def _channel_error(self, data, rule=None):
+        """Error dict if ``data`` names channels the caller can't use, else None."""
+        if not isinstance(data, dict):
+            return None
+        foreign = self._foreign_channel_ids(data.get("notification_channel_ids"), rule=rule)
+        if foreign:
+            return {"notification_channel_ids": [f"Unknown or inaccessible notification channel(s): {foreign}"]}
+        return None
 
     def get_object_for_permission_check(self):
         """Get object without queryset filtering for permission checks."""
@@ -180,6 +223,10 @@ class AlertRuleViewSet(viewsets.ModelViewSet):
         # Check if user can edit this rule
         if not rule.can_be_edited_by(request.user) and not self._user_has_manage_all_permission(request.user):
             return Response({"error": "You do not have permission to edit this rule"}, status=status.HTTP_403_FORBIDDEN)
+
+        channel_error = self._channel_error(request.data, rule=rule)
+        if channel_error:
+            return Response(channel_error, status=status.HTTP_400_BAD_REQUEST)
 
         # Perform the update directly using the rule we already fetched
         # (avoids re-fetching via get_queryset which may filter out the object)
@@ -233,6 +280,9 @@ class AlertRuleViewSet(viewsets.ModelViewSet):
         """Create a new alert rule."""
         serializer = AlertRuleCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        channel_error = self._channel_error(request.data)
+        if channel_error:
+            return Response(channel_error, status=status.HTTP_400_BAD_REQUEST)
 
         # Set owner if user is authenticated
         rule = serializer.save(owner=request.user) if request.user.is_authenticated else serializer.save()
@@ -270,9 +320,22 @@ class AlertRuleViewSet(viewsets.ModelViewSet):
     def toggle(self, request, pk=None):
         """Toggle rule enabled status."""
         rule = self.get_object()
+        # IsOwnerOrAdmin waves everyone through in AUTH_MODE=public, and the
+        # queryset exposes other users' shared/public rules for reading — so
+        # check edit rights explicitly, as update()/destroy() do. (Owner-less
+        # public-mode rules stay toggleable by anonymous callers.)
+        if (
+            not getattr(settings, "DEV_MODE", False)
+            and not rule.can_be_edited_by(request.user)
+            and not self._user_has_manage_all_permission(request.user)
+        ):
+            return Response({"error": "You do not have permission to edit this rule"}, status=status.HTTP_403_FORBIDDEN)
         rule.enabled = not rule.enabled
-        rule.save()
-        alert_service.invalidate_cache()
+        rule.save(update_fields=["enabled", "updated_at"])
+        # Invalidate AFTER the commit: doing it inside the atomic block lets a
+        # concurrent evaluator repopulate the cache from the pre-commit row and
+        # keep serving the stale enabled flag.
+        transaction.on_commit(alert_service.invalidate_cache)
         return Response(AlertRuleSerializer(rule, context={"request": request}).data)
 
     @extend_schema(summary="Get user's own rules", responses={200: AlertRuleSerializer(many=True)})
@@ -418,6 +481,8 @@ class AlertRuleViewSet(viewsets.ModelViewSet):
         """Create multiple rules at once (up to 100)."""
         rules_data = request.data.get("rules", [])
 
+        if not isinstance(rules_data, list):
+            return Response({"error": "rules must be a list"}, status=status.HTTP_400_BAD_REQUEST)
         if len(rules_data) > 100:
             return Response({"error": "Maximum 100 rules per request"}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -425,6 +490,10 @@ class AlertRuleViewSet(viewsets.ModelViewSet):
         errors = []
 
         for i, rule_data in enumerate(rules_data):
+            channel_error = self._channel_error(rule_data)
+            if channel_error:
+                errors.append({"index": i, "errors": channel_error})
+                continue
             serializer = AlertRuleCreateSerializer(data=rule_data)
             if serializer.is_valid():
                 rule = serializer.save(owner=request.user) if request.user.is_authenticated else serializer.save()
@@ -454,10 +523,21 @@ class AlertRuleViewSet(viewsets.ModelViewSet):
         if not rule_ids:
             return Response({"error": "No rule_ids provided"}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Filter to rules user can delete
-        queryset = AlertRule.objects.filter(id__in=rule_ids)
-        if not request.user.is_superuser:
-            queryset = queryset.filter(Q(owner=request.user) | Q(is_system=False))
+        if not isinstance(rule_ids, list):
+            return Response({"error": "rule_ids must be a list"}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Filter to rules user can delete. Anonymous callers (public mode) can
+        # only ever own owner-less rules — and filtering an FK by AnonymousUser
+        # raises, so branch explicitly. can_be_deleted_by() is the real gate.
+        try:
+            queryset = AlertRule.objects.filter(id__in=rule_ids)
+            if not request.user.is_authenticated:
+                queryset = queryset.filter(owner__isnull=True, is_system=False)
+            elif not request.user.is_superuser:
+                queryset = queryset.filter(Q(owner=request.user) | Q(is_system=False))
+            queryset = list(queryset)
+        except (ValueError, TypeError):
+            return Response({"error": "rule_ids must be integers"}, status=status.HTTP_400_BAD_REQUEST)
 
         deleted_count = 0
         for rule in queryset:
@@ -486,12 +566,23 @@ class AlertRuleViewSet(viewsets.ModelViewSet):
         if not rule_ids:
             return Response({"error": "No rule_ids provided"}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Filter to rules user can edit
-        queryset = AlertRule.objects.filter(id__in=rule_ids)
-        if not request.user.is_superuser:
-            queryset = queryset.filter(owner=request.user)
+        if not isinstance(rule_ids, list) or not isinstance(enabled, bool):
+            return Response(
+                {"error": "rule_ids must be a list and enabled a boolean"}, status=status.HTTP_400_BAD_REQUEST
+            )
 
-        updated = queryset.update(enabled=enabled)
+        # Filter to rules user can edit (anonymous = owner-less rules only;
+        # filtering an FK by AnonymousUser raises).
+        try:
+            queryset = AlertRule.objects.filter(id__in=rule_ids)
+            if not request.user.is_authenticated:
+                queryset = queryset.filter(owner__isnull=True)
+            elif not request.user.is_superuser and not self._user_has_manage_all_permission(request.user):
+                queryset = queryset.filter(owner=request.user)
+
+            updated = queryset.update(enabled=enabled)
+        except (ValueError, TypeError):
+            return Response({"error": "rule_ids must be integers"}, status=status.HTTP_400_BAD_REQUEST)
 
         if updated:
             alert_service.invalidate_cache()
@@ -542,7 +633,13 @@ class AlertRuleViewSet(viewsets.ModelViewSet):
     def import_rules(self, request):
         """Import rules from JSON (optionally replace all existing)."""
         rules_data = request.data.get("rules", [])
-        replace_all = request.data.get("replace_all", False)
+        replace_all = request.data.get("replace_all", False) is True
+
+        # Validate the payload BEFORE the destructive replace_all below.
+        if not isinstance(rules_data, list):
+            return Response({"error": "rules must be a list"}, status=status.HTTP_400_BAD_REQUEST)
+        if len(rules_data) > 1000:
+            return Response({"error": "Maximum 1000 rules per import"}, status=status.HTTP_400_BAD_REQUEST)
 
         if replace_all and request.user.is_authenticated:
             # Delete user's existing rules (except system rules)
@@ -552,11 +649,17 @@ class AlertRuleViewSet(viewsets.ModelViewSet):
         errors = []
 
         for i, rule_data in enumerate(rules_data):
-            # Remove fields that shouldn't be imported
-            rule_data.pop("id", None)
-            rule_data.pop("created_at", None)
-            rule_data.pop("updated_at", None)
-            rule_data.pop("last_triggered", None)
+            if not isinstance(rule_data, dict):
+                errors.append({"index": i, "errors": {"non_field_errors": ["Each rule must be an object"]}})
+                continue
+            # Remove fields that shouldn't be imported (copy: never mutate request data)
+            rule_data = {
+                k: v for k, v in rule_data.items() if k not in ("id", "created_at", "updated_at", "last_triggered")
+            }
+            channel_error = self._channel_error(rule_data)
+            if channel_error:
+                errors.append({"index": i, "errors": channel_error})
+                continue
 
             serializer = AlertRuleCreateSerializer(data=rule_data)
             if serializer.is_valid():
@@ -709,12 +812,8 @@ class AlertHistoryViewSet(viewsets.ReadOnlyModelViewSet):
         queryset = super().get_queryset().select_related("rule", "rule__owner", "acknowledged_by")
         user = self.request.user
 
-        # Time range filter
-        hours = self.request.query_params.get("hours", 24)
-        try:
-            hours = int(hours)
-        except ValueError:
-            hours = 24
+        # Time range filter (clamped: a huge value overflows timedelta -> 500)
+        hours = parse_int(self.request.query_params, "hours", 24, min_value=1, max_value=24 * 365)
 
         cutoff = timezone.now() - timedelta(hours=hours)
         queryset = queryset.filter(triggered_at__gte=cutoff)
@@ -766,6 +865,20 @@ class AlertHistoryViewSet(viewsets.ReadOnlyModelViewSet):
         aggregates = (
             AlertAggregate.objects.filter(window_start__gte=cutoff).select_related("rule").order_by("-window_start")
         )
+
+        # Same visibility as the history rows themselves: aggregates expose the
+        # rule name + sample aircraft, so they must not leak other users'
+        # private rules. Superusers and DEV_MODE see everything.
+        user = request.user
+        if getattr(settings, "DEV_MODE", False) or (user.is_authenticated and user.is_superuser):
+            pass
+        elif user.is_authenticated:
+            subscribed_rule_ids = AlertSubscription.objects.filter(user=user).values_list("rule_id", flat=True)
+            aggregates = aggregates.filter(
+                Q(rule__owner=user) | Q(rule_id__in=subscribed_rule_ids) | Q(rule__visibility="public")
+            )
+        else:
+            aggregates = aggregates.filter(Q(rule__visibility="public") | Q(rule__owner__isnull=True))
 
         serializer = AlertAggregateSerializer(aggregates, many=True)
         return Response(

@@ -360,3 +360,59 @@ def broadcast_safety_event(
         data=event_data,
         namespace=namespace,
     )
+
+
+# =============================================================================
+# Owner-scoped alert delivery
+# =============================================================================
+#
+# Alert history is owner-scoped (REST AlertHistoryViewSet.get_queryset), so a
+# triggered alert must not fan out to every "alerts" subscriber. Sockets that
+# subscribe to the alerts topic additionally join the rooms returned by
+# alert_rooms_for_user(); broadcast_alert_triggered() routes an alert to the
+# rooms whose members are allowed to see it.
+
+ALERTS_PUBLIC_ROOM = "alerts_public"  # every alerts subscriber (public / owner-less rules)
+ALERTS_ADMIN_ROOM = "alerts_admin"  # superusers (see every alert, like REST)
+
+
+def alert_user_room(user_id) -> str:
+    """Room carrying alerts visible to one specific user."""
+    return f"alerts_user_{user_id}"
+
+
+def alert_rooms_for_user(user) -> list[str]:
+    """Rooms an alerts subscriber joins, by identity (no DB access)."""
+    rooms = [ALERTS_PUBLIC_ROOM]
+    if user is not None and getattr(user, "is_authenticated", False):
+        if getattr(user, "is_superuser", False):
+            # The admin room already receives every non-public alert; joining
+            # the personal room too would deliver the user's own alerts twice.
+            rooms.append(ALERTS_ADMIN_ROOM)
+        elif getattr(user, "id", None) is not None:
+            rooms.append(alert_user_room(user.id))
+    return rooms
+
+
+def broadcast_alert_triggered(
+    alert_data: dict,
+    owner_id=None,
+    visibility: str | None = None,
+    subscriber_user_ids=(),
+    namespace: str = "/",
+) -> bool:
+    """Emit ``alert:triggered`` only to sockets allowed to see this alert.
+
+    Mirrors the REST alert-history visibility rules: an alert from a public or
+    owner-less rule reaches every alerts subscriber; otherwise it reaches the
+    rule owner, the rule's subscribers (``subscriber_user_ids``) and superusers.
+    Target user ids are de-duplicated so nobody receives the event twice.
+    """
+    if visibility == "public" or owner_id is None:
+        return sync_emit("alert:triggered", alert_data, room=ALERTS_PUBLIC_ROOM, namespace=namespace)
+
+    user_ids = {owner_id, *(uid for uid in subscriber_user_ids if uid is not None)}
+    ok = sync_emit("alert:triggered", alert_data, room=ALERTS_ADMIN_ROOM, namespace=namespace)
+    for user_id in user_ids:
+        ok = sync_emit("alert:triggered", alert_data, room=alert_user_room(user_id), namespace=namespace) and ok
+    return ok

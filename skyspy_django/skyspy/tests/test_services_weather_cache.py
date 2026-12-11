@@ -675,3 +675,147 @@ class AviationDataCacheTests(TestCase):
         self.assertTrue(result)
         key = weather_cache._make_aviation_cache_key("navaids", bbox)
         self.assertEqual(cache.get(key), test_data)
+
+
+# =============================================================================
+# Regression: exhausted AWC retries must degrade, not raise
+# =============================================================================
+
+
+def _awc_client(side_effect):
+    """A stand-in pooled client whose .get() follows ``side_effect``."""
+    client = MagicMock()
+    client.get.side_effect = side_effect
+    return client
+
+
+def _awc_status_error(status_code: int) -> httpx.HTTPStatusError:
+    response = MagicMock(spec=httpx.Response)
+    response.status_code = status_code
+    return httpx.HTTPStatusError(f"HTTP {status_code}", request=MagicMock(), response=response)
+
+
+@pytest.fixture
+def _no_backoff_sleep():
+    """Make tenacity's exponential backoff instant."""
+    with patch("time.sleep"):
+        yield
+
+
+@pytest.fixture
+def _clean_weather_cache():
+    cache.clear()
+    yield
+    cache.clear()
+
+
+@pytest.mark.usefixtures("_no_backoff_sleep", "_clean_weather_cache")
+class TestAwcRetryExhaustion:
+    """tenacity used to raise RetryError (not an httpx.HTTPError) once attempts
+    were spent, which escaped every ``except httpx.HTTPError`` in this module."""
+
+    def test_fetch_awc_data_returns_error_dict_when_retries_exhausted(self):
+        client = _awc_client(httpx.ConnectTimeout("timed out"))
+        with patch.object(weather_cache, "_http", return_value=client):
+            result = weather_cache._fetch_awc_data("pirep", {"format": "json"})
+        assert isinstance(result, dict) and "error" in result
+        assert client.get.call_count == 3  # transient errors are retried
+
+    def test_http_get_awc_reraises_the_httpx_error_not_retry_error(self):
+        client = _awc_client(httpx.ConnectError("down"))
+        with patch.object(weather_cache, "_http", return_value=client), pytest.raises(httpx.HTTPError):
+            weather_cache._http_get_awc("https://example.invalid/x", {})
+
+    def test_4xx_is_not_retried(self):
+        response = MagicMock()
+        response.raise_for_status.side_effect = _awc_status_error(400)
+        client = _awc_client([response])
+        with patch.object(weather_cache, "_http", return_value=client):
+            result = weather_cache._fetch_awc_data("windtemp", {"format": "json"})
+        assert "error" in result
+        assert client.get.call_count == 1
+
+    def test_fetch_sigmets_returns_empty_list_when_upstream_down(self):
+        client = _awc_client(httpx.ReadTimeout("timed out"))
+        with patch.object(weather_cache, "_http", return_value=client):
+            assert weather_cache.fetch_sigmets() == []
+
+    def test_fetch_winds_aloft_returns_none_when_retries_exhausted(self):
+        client = _awc_client(httpx.ConnectTimeout("timed out"))
+        with patch.object(weather_cache, "_http", return_value=client):
+            assert weather_cache.fetch_winds_aloft(34.0, -118.0) is None
+
+    def test_fetch_winds_aloft_backs_off_after_failure(self):
+        """One failure must not be repeated for every aircraft grid cell."""
+        response = MagicMock()
+        response.raise_for_status.side_effect = _awc_status_error(400)  # product retired upstream
+        client = _awc_client(lambda *a, **k: response)
+        with patch.object(weather_cache, "_http", return_value=client):
+            assert weather_cache.fetch_winds_aloft(34.0, -118.0) is None
+            assert weather_cache.fetch_winds_aloft(40.7, -74.0) is None
+            assert weather_cache.fetch_winds_aloft(47.4, -122.3) is None
+        assert client.get.call_count == 1
+        assert cache.get(weather_cache._WINDS_UNAVAILABLE_KEY)
+
+
+# =============================================================================
+# Regression: PIREP ingest reads the keys AWC actually sends
+# =============================================================================
+
+
+@pytest.mark.django_db
+class TestPirepUpstreamMapping:
+    AWC_ROW = {
+        "receiptTime": "2026-01-01T00:05:00Z",
+        "obsTime": 1767225600,
+        "icaoId": "KSEA",
+        "acType": "B738",
+        "lat": 47.5,
+        "lon": -122.0,
+        "fltLvl": 350,
+        "fltLvlType": "OTHER",
+        "clouds": [{"cover": "BKN", "base": 40, "top": 80}],
+        "temp": -52,
+        "wdir": 270,
+        "wspd": 85,
+        "icgInt1": "LGT",
+        "icgType1": "RIME",
+        "icgBas1": 120,
+        "icgTop1": 160,
+        "tbInt1": "MOD-SEV",
+        "tbType1": "CAT",
+        "tbFreq1": "OCNL",
+        "tbBas1": 370,
+        "tbTop1": 330,  # AWC sometimes sends the layer top-first
+        "pirepType": "Urgent PIREP",
+        "rawOb": "SEA UUA /OV SEA/TM 0000/FL350/TP B738/TB MOD-SEV CAT 330-370",
+    }
+
+    def test_awc_keys_populate_turbulence_icing_and_altitude(self):
+        row_id = weather_cache.store_pirep(dict(self.AWC_ROW))
+        assert row_id is not None
+        row = CachedPirep.objects.get(pk=row_id)
+        assert row.report_type == "UUA"
+        assert row.location == "KSEA"
+        assert row.flight_level == 350
+        assert row.altitude_ft == 35000
+        assert row.turbulence_type == "MOD-SEV"
+        assert row.turbulence_freq == "OCNL"
+        assert (row.turbulence_base_ft, row.turbulence_top_ft) == (33000, 37000)
+        assert row.icing_intensity == "LGT"
+        assert row.icing_type == "RIME"
+        assert (row.icing_base_ft, row.icing_top_ft) == (12000, 16000)
+
+    def test_legacy_key_spellings_still_accepted(self):
+        fields = weather_cache._pirep_upstream_fields(
+            {"reportType": "UA", "fltlvl": "350", "turbType": "MOD", "location": "SEA"}
+        )
+        assert fields["report_type"] == "UA"
+        assert fields["flight_level"] == 350
+        assert fields["altitude_ft"] == 35000
+        assert fields["turbulence_type"] == "MOD"
+        assert fields["location"] == "SEA"
+
+    def test_routine_pirep_type_maps_to_ua(self):
+        assert weather_cache._pirep_upstream_fields({"pirepType": "PIREP"})["report_type"] == "UA"
+        assert weather_cache._pirep_upstream_fields({"pirepType": "AIREP"})["report_type"] == "UA"

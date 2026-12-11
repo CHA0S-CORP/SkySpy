@@ -14,46 +14,62 @@ from django.dispatch import receiver
 logger = logging.getLogger(__name__)
 
 
-def evaluate_suppression_windows(windows) -> bool:
+def evaluate_suppression_windows(windows, now=None) -> bool:
     """Return True if the local wall-clock time falls in any suppression window.
 
     Windows are ``[{"day": "saturday", "start": "22:00", "end": "08:00"}, ...]``.
     ``day`` is optional (empty = every day); ``start > end`` denotes an overnight
-    window. Shared by AlertRule.is_in_suppression_window() and the alert service
-    (via CompiledRule) so both evaluate windows identically.
+    window, whose ``day`` names the day it STARTS on - so the example above
+    covers Saturday 22:00 through Sunday 08:00. Evaluated in the project
+    timezone (settings.TIME_ZONE). Shared by AlertRule.is_in_suppression_window()
+    and the alert service (via CompiledRule) so both evaluate windows identically.
+
+    ``now`` (an aware or naive datetime) overrides the clock, for tests.
     """
     if not windows:
         return False
 
+    import calendar
+
+    from django.utils import timezone as dj_timezone
+
     try:
-        import calendar
-        from datetime import datetime
-
-        now = datetime.now()
+        if now is None:
+            now = dj_timezone.localtime(dj_timezone.now())
+        elif dj_timezone.is_aware(now):
+            now = dj_timezone.localtime(now)
         current_day = calendar.day_name[now.weekday()].lower()
+        previous_day = calendar.day_name[(now.weekday() - 1) % 7].lower()
         current_time = now.strftime("%H:%M")
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return False
 
-        for window in windows:
-            day = window.get("day", "").lower()
-            start = window.get("start", "")
-            end = window.get("end", "")
+    for window in windows:
+        # Isolate each window: one malformed entry (e.g. "day": null) must not
+        # disable every other suppression window on the rule.
+        try:
+            day = (window.get("day") or "").strip().lower()
+            start = window.get("start") or ""
+            end = window.get("end") or ""
 
-            if day and day != current_day:
+            if not (start and end):
                 continue
 
-            if start and end:
-                if start <= end:
-                    # Normal window (e.g., 09:00 - 17:00)
-                    if start <= current_time <= end:
-                        return True
-                else:
-                    # Overnight window (e.g., 22:00 - 08:00)
-                    if current_time >= start or current_time <= end:
-                        return True
+            if start <= end:
+                # Normal window (e.g., 09:00 - 17:00)
+                if (not day or day == current_day) and start <= current_time <= end:
+                    return True
+            else:
+                # Overnight window (e.g., 22:00 - 08:00): the evening half
+                # belongs to `day`, the morning half to the day AFTER it.
+                if current_time >= start and (not day or day == current_day):
+                    return True
+                if current_time <= end and (not day or day == previous_day):
+                    return True
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
 
-        return False
-    except (ValueError, KeyError, TypeError, AttributeError):
-        return False
+    return False
 
 
 class AlertRule(models.Model):

@@ -276,6 +276,17 @@ def verify_notification_channel(channel_id: int) -> dict[str, Any]:
     except NotificationChannel.DoesNotExist:
         return {"success": False, "error": "Channel not found"}
 
+    # SSRF gate: the test send is a delivery like any other, so a channel whose
+    # host resolves to an internal address must not be probed through it.
+    from skyspy.services.notifications import webhook_delivery_allowed
+
+    if not webhook_delivery_allowed(channel.apprise_url):
+        logger.warning(f"Blocked test notification for channel {channel_id}: unsafe URL")
+        channel.last_failure = timezone.now()
+        channel.last_error = "Blocked unsafe notification URL (SSRF)"
+        channel.save(update_fields=["last_failure", "last_error"])
+        return {"success": False, "error": "Notification URL targets a private/internal address"}
+
     try:
         apobj = apprise.Apprise()
         apobj.add(channel.apprise_url)

@@ -117,6 +117,24 @@ describe('useBulkAircraftInfo', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it('enriches every hex by chunking past the 100-per-request server cap', async () => {
+    const hexes = Array.from({ length: 250 }, (_, i) => `A${String(i).padStart(5, '0')}`);
+    const fetchMock = vi.fn((url) => {
+      const list = decodeURIComponent(url.split('icao=')[1]).split(',');
+      return jsonResponse({ aircraft: Object.fromEntries(list.map((h) => [h, {}])) });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { result } = renderHook(() => useBulkAircraftInfo(hexes, ''));
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(Object.keys(result.current)).toHaveLength(250);
+    expect(result.current.A00249).toBeDefined();
+  });
+
   it('resolves to {} on fetch error', async () => {
     vi.stubGlobal(
       'fetch',

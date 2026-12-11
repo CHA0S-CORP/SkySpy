@@ -399,6 +399,17 @@ services:
     command: >
       celery -A skyspy beat
       --loglevel=info
+    # Beat serves no HTTP, so the image's inherited curl :8000/health/ check
+    # always fails ("unhealthy"). Verify the beat scheduler is PID 1 (the
+    # container's main process — if beat crashes, PID 1 exits and the container
+    # restarts). Reads PID 1's cmdline directly (python is always present; no
+    # self-match since the check process isn't PID 1).
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys;sys.exit(0 if b'beat' in open('/proc/1/cmdline','rb').read() else 1)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
 
   # ---------------------------------------------------------------------------
   # ACARS UDP Listener (optional)
@@ -430,6 +441,15 @@ services:
     networks:
       - skyspy-network
     command: python manage.py run_acars
+    # run_acars serves no HTTP (inherited curl check always fails) and has no
+    # heartbeat metric — verify the poller is PID 1 (crash → PID 1 exits →
+    # container restarts). Reads PID 1's cmdline (no self-match; python present).
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys;sys.exit(0 if b'run_acars' in open('/proc/1/cmdline','rb').read() else 1)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
 
   # ---------------------------------------------------------------------------
   # vLLM — self-hosted OpenAI-compatible model server (GPU only)
@@ -453,13 +473,21 @@ services:
       - gpu
     environment:
       HUGGING_FACE_HUB_TOKEN: ${HUGGING_FACE_HUB_TOKEN:-}
+    # The extra serving knobs below are what the tuner (tuning/vllm/) sweeps.
+    # Paste the winning tuning/vllm/results/best.env values into .env to reproduce
+    # the best config found on the box. Defaults mirror vLLM's own defaults so the
+    # server behaves identically when they're unset.
     command: >
       --model ${VLLM_MODEL:-Qwen/Qwen2.5-7B-Instruct}
       --served-model-name ${ASSISTANT_MODEL:-Qwen/Qwen2.5-7B-Instruct}
       --max-model-len ${VLLM_MAX_MODEL_LEN:-32768}
       --gpu-memory-utilization ${VLLM_GPU_MEMORY_UTILIZATION:-0.90}
+      --max-num-seqs ${VLLM_MAX_NUM_SEQS:-256}
+      --max-num-batched-tokens ${VLLM_MAX_NUM_BATCHED_TOKENS:-8192}
+      --kv-cache-dtype ${VLLM_KV_CACHE_DTYPE:-auto}
       --enable-auto-tool-choice
       --tool-call-parser ${VLLM_TOOL_PARSER:-hermes}
+      ${VLLM_EXTRA_ARGS:---enable-prefix-caching}
       --port 8000
     ports:
       - "${VLLM_PORT:-8000}:8000"

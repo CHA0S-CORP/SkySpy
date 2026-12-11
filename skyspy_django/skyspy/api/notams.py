@@ -12,8 +12,10 @@ from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
+from skyspy.api.params import parse_int
+from skyspy.api.throttles import LLMRateThrottle
 from skyspy.auth.authentication import APIKeyAuthentication, OptionalJWTAuthentication
-from skyspy.auth.permissions import FeatureBasedPermission
+from skyspy.auth.permissions import CanUseLLM, FeatureBasedPermission, RequirePermissions
 from skyspy.serializers.notams import (
     NotamListResponseSerializer,
     NotamStatsSerializer,
@@ -28,6 +30,26 @@ class NotamViewSet(viewsets.ViewSet):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [FeatureBasedPermission]
+
+    # LLM-backed (one model call each, cost/abuse): gated like every other AI
+    # endpoint — authenticated + assistant.view even in AUTH_MODE=public — and
+    # rate-limited on the scoped `llm` bucket.
+    _LLM_ACTIONS = {"ai_summary", "brief"}
+
+    def get_permissions(self):
+        action_name = getattr(self, "action", None)
+        if action_name in self._LLM_ACTIONS:
+            return [CanUseLLM()]
+        if action_name == "refresh":
+            # Queues an external FAA fetch: an authenticated caller in every
+            # mode (never an anonymous public visitor).
+            return [RequirePermissions.with_perms("aircraft.view")()]
+        return super().get_permissions()
+
+    def get_throttles(self):
+        if getattr(self, "action", None) in self._LLM_ACTIONS:
+            return [LLMRateThrottle()]
+        return super().get_throttles()
 
     @extend_schema(
         summary="List NOTAMs",
@@ -59,11 +81,7 @@ class NotamViewSet(viewsets.ViewSet):
             radius_nm = 100
         notam_type = request.query_params.get("type")
         active_only = request.query_params.get("active_only", "true").lower() == "true"
-        try:
-            limit = int(request.query_params.get("limit", 100))
-            limit = min(limit, 1000)  # Cap at 1000
-        except (ValueError, TypeError):
-            limit = 100
+        limit = parse_int(request.query_params, "limit", 100, min_value=0, max_value=1000)
 
         # Convert lat/lon to float if provided
         if lat:

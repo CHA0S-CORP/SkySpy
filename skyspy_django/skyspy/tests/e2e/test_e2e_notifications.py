@@ -490,7 +490,10 @@ class TestNotificationChannelTest:
         assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
         data = response.json()
         assert data["success"] is False
-        assert "Invalid URL format" in data["message"]
+        # The raw exception text is not echoed back (it can carry response
+        # bodies / internal addresses from the target).
+        assert "Invalid URL format" not in data["message"]
+        assert data["message"]
 
 
 # =============================================================================
@@ -764,14 +767,14 @@ class TestGlobalNotificationConfig:
         result = response.json()
         assert result["enabled"] is False
 
-    def test_global_test_notification(self, operator_client, global_notification_config, mock_apprise):
+    def test_global_test_notification(self, superuser_client, global_notification_config, mock_apprise):
         """Test sending a test notification using global config."""
         # Ensure config has URLs
         global_notification_config.apprise_urls = "discord://test/webhook"
         global_notification_config.enabled = True
         global_notification_config.save()
 
-        response = operator_client.post(
+        response = superuser_client.post(
             "/api/v1/notifications/test/", {"title": "Global Test", "message": "Test message"}, format="json"
         )
 
@@ -779,26 +782,26 @@ class TestGlobalNotificationConfig:
         data = response.json()
         assert "success" in data
 
-    def test_global_test_notification_no_urls_configured(self, operator_client, db):
+    def test_global_test_notification_no_urls_configured(self, superuser_client, db):
         """Test global test notification when no URLs are configured."""
         config = NotificationConfig.get_config()
         config.apprise_urls = ""
         config.save()
 
-        response = operator_client.post("/api/v1/notifications/test/", {}, format="json")
+        response = superuser_client.post("/api/v1/notifications/test/", {}, format="json")
 
         assert response.status_code == status.HTTP_200_OK
         data = response.json()
         assert data["success"] is False
         assert "configured" in data["message"].lower()
 
-    def test_global_test_notification_disabled(self, operator_client, global_notification_config):
+    def test_global_test_notification_disabled(self, superuser_client, global_notification_config):
         """Test global test notification when notifications are disabled."""
         global_notification_config.enabled = False
         global_notification_config.apprise_urls = "discord://test/test"
         global_notification_config.save()
 
-        response = operator_client.post("/api/v1/notifications/test/", {}, format="json")
+        response = superuser_client.post("/api/v1/notifications/test/", {}, format="json")
 
         assert response.status_code == status.HTTP_200_OK
         data = response.json()

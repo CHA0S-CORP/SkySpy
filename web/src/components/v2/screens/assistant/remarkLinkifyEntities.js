@@ -19,6 +19,33 @@ const ENTITY_RE = /\b(N[0-9][0-9A-Z]{1,4})\b|\b([A-Z]{3}[0-9]{1,4}[A-Z]?)\b|\b([
 
 const hasLetter = (s) => /[A-F]/.test(s);
 
+// Three-letter prefixes that look like an ICAO airline code followed by digits
+// but are aircraft type designators / marketing names (CRJ9, DHC8, GLF5, BCS3,
+// ATR72, ERJ145, EMB190) or aviation shorthand (RWY25, ILS24, UTC8). Linking
+// those sent users to a "callsign" that is really an aircraft type.
+const NOT_AIRLINE_PREFIXES = new Set([
+  'CRJ',
+  'DHC',
+  'GLF',
+  'BCS',
+  'ATR',
+  'ERJ',
+  'EMB',
+  'RWY',
+  'ILS',
+  'VOR',
+  'NDB',
+  'DME',
+  'UTC',
+  'GMT',
+  'QNH',
+  'RVR',
+  'TWY',
+  'SID',
+]);
+
+const isCallsign = (s) => !NOT_AIRLINE_PREFIXES.has(s.slice(0, 3));
+
 /** Return an array of mdast nodes (text + link) for a raw string, or null if no match. */
 function linkifyString(value) {
   ENTITY_RE.lastIndex = 0;
@@ -30,13 +57,14 @@ function linkifyString(value) {
     // Bare 6-hex made entirely of digits is almost always a squawk/number, not
     // an ICAO address — skip it to avoid false links.
     if (hex && !hasLetter(hex)) continue;
+    if (call && !isCallsign(call)) continue;
     const start = match.index;
     if (start > last) nodes.push({ type: 'text', value: value.slice(last, start) });
 
     let url;
-    if (reg) url = `#airframe?tail=${reg}`;
-    else if (call) url = `#airframe?call=${call}`;
-    else url = `#airframe?icao=${hex}`;
+    if (reg) url = `#airframe?tail=${encodeURIComponent(reg)}`;
+    else if (call) url = `#airframe?call=${encodeURIComponent(call)}`;
+    else url = `#airframe?icao=${encodeURIComponent(hex)}`;
 
     nodes.push({ type: 'link', url, children: [{ type: 'text', value: full }] });
     last = start + full.length;

@@ -351,3 +351,28 @@ func TestClearAllOldTriggers(t *testing.T) {
 		t.Error("Rule 2 should be able to trigger after clearing")
 	}
 }
+
+// The default emergency rule must fire for 7500/7600/7700 only - not for
+// ordinary discrete codes that merely share the first two digits.
+func TestDefaultEmergencyRule_ExactCodesOnly(t *testing.T) {
+	var emergency *AlertRule
+	for _, r := range DefaultAlertRules() {
+		if r.ID == "emergency_squawk" {
+			emergency = r
+		}
+	}
+	if emergency == nil {
+		t.Fatal("emergency rule missing")
+	}
+	engine := NewAlertEngine()
+	for code, want := range map[string]bool{
+		"7500": true, "7600": true, "7700": true,
+		"7701": false, "7777": false, "7610": false, "7654": false, "7501": false, "7577": false,
+		"1200": false, "": false,
+	} {
+		got := engine.evaluateRule(emergency, &AircraftState{Hex: "ABC123", Squawk: code}, nil)
+		if got != want {
+			t.Errorf("squawk %q: emergency=%v, want %v", code, got, want)
+		}
+	}
+}

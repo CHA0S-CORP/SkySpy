@@ -19,7 +19,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.viewsets import ViewSet
 
-from skyspy.api.throttles import AuthRateThrottle
+from skyspy.api.throttles import MobilePositionRateThrottle
 from skyspy.auth.authentication import APIKeyAuthentication, OptionalJWTAuthentication
 from skyspy.auth.permissions import FeatureBasedPermission
 from skyspy.services.law_enforcement_db import (
@@ -49,7 +49,12 @@ class MobileViewSet(ViewSet):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [FeatureBasedPermission]
-    throttle_classes = [AuthRateThrottle]
+    # Deliberately anonymous in AUTH_MODE=public: every write is the caller's
+    # own client-generated session (position + threat tracking), not shared data.
+    allow_anonymous_write = True
+    # ~1 Hz position polling: its own bucket, not the 5/min login `auth` scope
+    # (which this view both exhausted instantly and drained for real logins).
+    throttle_classes = [MobilePositionRateThrottle]
 
     @action(detail=False, methods=["POST"], url_path="position")
     def update_position(self, request):

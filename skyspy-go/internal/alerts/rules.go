@@ -219,9 +219,11 @@ func DefaultAlertRules() []*AlertRule {
 	// Emergency squawk rule (7500/7600/7700)
 	emergency := NewAlertRule("emergency_squawk", "Emergency Squawk")
 	emergency.Description = "Aircraft transmitting emergency squawk code"
-	emergency.AddCondition(ConditionSquawk, "77*")
-	emergency.AddCondition(ConditionSquawk, "76*")
-	emergency.AddCondition(ConditionSquawk, "75*")
+	// Exact codes only: wildcards such as "77*" also match ordinary discrete
+	// codes (7701-7777, 7601-7677, 7501-7577) and raise false emergencies.
+	emergency.AddCondition(ConditionSquawk, "7700")
+	emergency.AddCondition(ConditionSquawk, "7600")
+	emergency.AddCondition(ConditionSquawk, "7500")
 	emergency.AddAction(ActionNotify, "EMERGENCY: {callsign} squawking {squawk}")
 	emergency.AddAction(ActionSound, "emergency")
 	emergency.AddAction(ActionHighlight, "")

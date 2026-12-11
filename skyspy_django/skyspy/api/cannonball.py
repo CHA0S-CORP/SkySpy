@@ -17,6 +17,7 @@ import contextlib
 import logging
 from datetime import timedelta
 
+from django.conf import settings
 from django.core.cache import cache
 from django.db.models import Q
 from django.utils import timezone
@@ -28,9 +29,10 @@ from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from skyspy.api.throttles import AuthRateThrottle
+from skyspy.api.params import parse_int
+from skyspy.api.throttles import AuthRateThrottle, MobilePositionRateThrottle
 from skyspy.auth.authentication import APIKeyAuthentication, OptionalJWTAuthentication
-from skyspy.auth.permissions import FeatureBasedPermission
+from skyspy.auth.permissions import FeatureBasedPermission, RequirePermissions
 from skyspy.models import (
     CannonballAlert,
     CannonballKnownAircraft,
@@ -130,6 +132,10 @@ class CannonballLocationView(APIView):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [FeatureBasedPermission]
+    # Deliberately anonymous in AUTH_MODE=public: the write is the caller's own
+    # (session-keyed, 5-minute) location, used only for their threat distances.
+    allow_anonymous_write = True
+    throttle_classes = [MobilePositionRateThrottle]
 
     @extend_schema(
         summary="Update user location",
@@ -176,6 +182,9 @@ class CannonballActivateView(APIView):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [FeatureBasedPermission]
+    # Deliberately anonymous in AUTH_MODE=public: a no-op for anonymous callers
+    # (only an authenticated user's own active flag is touched).
+    allow_anonymous_write = True
 
     @extend_schema(summary="Activate Cannonball mode", responses={200: dict})
     def post(self, request):
@@ -227,14 +236,11 @@ class CannonballSessionViewSet(viewsets.ReadOnlyModelViewSet):
             queryset = queryset.filter(is_active=True)
 
         # Time range filter
-        hours = self.request.query_params.get("hours")
-        if hours:
-            try:
-                hours = int(hours)
+        if self.request.query_params.get("hours"):
+            hours = parse_int(self.request.query_params, "hours", 0, min_value=0, max_value=24 * 365)
+            if hours:
                 cutoff = timezone.now() - timedelta(hours=hours)
                 queryset = queryset.filter(last_seen__gte=cutoff)
-            except ValueError:
-                pass
 
         return queryset.order_by("-last_seen")
 
@@ -271,7 +277,11 @@ class CannonballSessionViewSet(viewsets.ReadOnlyModelViewSet):
         )
 
     @extend_schema(summary="End a session manually", responses={200: CannonballSessionSerializer})
-    @action(detail=True, methods=["post"])
+    @action(
+        detail=True,
+        methods=["post"],
+        permission_classes=[RequirePermissions.with_perms("cannonball.manage")],
+    )
     def end(self, request, pk=None):
         """End a tracking session."""
         session = self.get_object()
@@ -299,13 +309,9 @@ class CannonballPatternViewSet(viewsets.ReadOnlyModelViewSet):
             queryset = queryset.filter(ended_at__isnull=True)
 
         # Time range filter
-        hours = self.request.query_params.get("hours", 24)
-        try:
-            hours = int(hours)
-            cutoff = timezone.now() - timedelta(hours=hours)
-            queryset = queryset.filter(detected_at__gte=cutoff)
-        except ValueError:
-            pass
+        hours = parse_int(self.request.query_params, "hours", 24, min_value=1, max_value=24 * 365)
+        cutoff = timezone.now() - timedelta(hours=hours)
+        queryset = queryset.filter(detected_at__gte=cutoff)
 
         return queryset.order_by("-detected_at")
 
@@ -340,11 +346,7 @@ class CannonballPatternViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=False, methods=["get"])
     def stats(self, request):
         """Get pattern detection statistics."""
-        try:
-            hours = int(request.query_params.get("hours", 24))
-            hours = min(hours, 720)  # Cap at 30 days
-        except (ValueError, TypeError):
-            hours = 24
+        hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=720)
         cutoff = timezone.now() - timedelta(hours=hours)
         queryset = self.get_queryset().filter(detected_at__gte=cutoff)
 
@@ -385,18 +387,22 @@ class CannonballAlertViewSet(viewsets.ReadOnlyModelViewSet):
         """Filter alerts with optional parameters."""
         queryset = super().get_queryset()
 
-        # User filtering
-        if self.request.user.is_authenticated:
-            queryset = queryset.filter(Q(user=self.request.user) | Q(user__isnull=True))
+        # User filtering: own + owner-less alerts. Anonymous callers (public
+        # mode) get ONLY owner-less alerts — previously they were unscoped and
+        # saw (and could acknowledge) every user's alerts, which carry the
+        # user's position. Superusers and DEV_MODE see everything.
+        user = self.request.user
+        if getattr(settings, "DEV_MODE", False) or (user.is_authenticated and user.is_superuser):
+            pass
+        elif user.is_authenticated:
+            queryset = queryset.filter(Q(user=user) | Q(user__isnull=True))
+        else:
+            queryset = queryset.filter(user__isnull=True)
 
         # Time range filter
-        hours = self.request.query_params.get("hours", 24)
-        try:
-            hours = int(hours)
-            cutoff = timezone.now() - timedelta(hours=hours)
-            queryset = queryset.filter(created_at__gte=cutoff)
-        except ValueError:
-            pass
+        hours = parse_int(self.request.query_params, "hours", 24, min_value=1, max_value=24 * 365)
+        cutoff = timezone.now() - timedelta(hours=hours)
+        queryset = queryset.filter(created_at__gte=cutoff)
 
         # Unacknowledged only
         unack_only = self.request.query_params.get("unacknowledged", "false")
@@ -437,7 +443,8 @@ class CannonballAlertViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=False, methods=["post"], url_path="acknowledge-all")
     def acknowledge_all(self, request):
         """Acknowledge all unacknowledged alerts."""
-        queryset = self.get_queryset().filter(acknowledged=False)
+        # order_by() cleared: UPDATE can't carry the select_related/ordering.
+        queryset = self.get_queryset().filter(acknowledged=False).order_by()
         updated = queryset.update(acknowledged=True, acknowledged_at=timezone.now())
         return Response(
             {
@@ -451,10 +458,18 @@ class CannonballKnownAircraftViewSet(viewsets.ModelViewSet):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [FeatureBasedPermission]
-    throttle_classes = [AuthRateThrottle]
     queryset = CannonballKnownAircraft.objects.all()
     filter_backends = [DjangoFilterBackend]
     filterset_fields = ["agency_type", "agency_state", "verified", "source"]
+
+    def get_permissions(self):
+        # The known-LE database drives threat classification for everyone:
+        # mutating it (create/update/delete/verify) needs an authenticated user
+        # in every mode, plus cannonball.manage outside public mode. Reads keep
+        # the feature gate (and the global throttle, not the login bucket).
+        if self.request.method not in ("GET", "HEAD", "OPTIONS"):
+            return [RequirePermissions.with_perms("cannonball.manage")()]
+        return super().get_permissions()
 
     def get_serializer_class(self):
         if self.action == "create":
@@ -744,13 +759,9 @@ class PatternAnalyticsViewSet(viewsets.ModelViewSet):
         queryset = super().get_queryset()
 
         # Time range filter
-        hours = self.request.query_params.get("hours", 168)  # Default 7 days
-        try:
-            hours = int(hours)
-            cutoff = timezone.now() - timedelta(hours=hours)
-            queryset = queryset.filter(detected_at__gte=cutoff)
-        except ValueError:
-            pass
+        hours = parse_int(self.request.query_params, "hours", 168, min_value=1, max_value=24 * 365)  # default 7d
+        cutoff = timezone.now() - timedelta(hours=hours)
+        queryset = queryset.filter(detected_at__gte=cutoff)
 
         return queryset.order_by("-detected_at")
 

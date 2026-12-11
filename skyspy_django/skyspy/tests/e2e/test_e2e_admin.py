@@ -22,6 +22,7 @@ import pytest
 from django.contrib.auth.models import User
 from django.utils import timezone
 from rest_framework import status
+from rest_framework.test import APIClient
 
 from skyspy.models.auth import (
     DEFAULT_ROLES,
@@ -665,21 +666,48 @@ class TestRoleManagementUpdate:
         result = response.json()
         assert "alerts.create" in result["permissions"]
 
-    def test_cannot_update_system_role_permissions(self, superadmin_client, all_roles):
-        """Cannot update permissions of a system role."""
+    def test_system_role_permissions_editable_but_identity_fixed(self, superadmin_client, all_roles):
+        """System roles are tunable (permissions) but name / is_system stay immutable."""
+        role = all_roles["viewer"]
         response = superadmin_client.patch(
-            f"/api/v1/admin/roles/{all_roles['viewer'].id}/",
+            f"/api/v1/admin/roles/{role.id}/",
+            {"permissions": ["aircraft.view", "alerts.view"], "name": "renamed_viewer", "is_system": False},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        result = response.json()
+        assert result["permissions"] == ["aircraft.view", "alerts.view"]
+        assert result["name"] == "viewer"
+        assert result["is_system"] is True
+        role.refresh_from_db()
+        assert role.name == "viewer"
+        assert role.is_system is True
+
+    def test_cannot_grant_system_role_permissions_caller_lacks(self, create_user, all_roles):
+        """A role editor cannot escalate a system role past their own permission set."""
+        editor_role = Role.objects.create(
+            name="role_editor",
+            display_name="Role Editor",
+            permissions=["aircraft.view", "roles.view", "roles.edit"],
+            is_system=False,
+        )
+        editor, _ = create_user("role_editor_user", role=editor_role)
+        client = APIClient()
+        client.force_authenticate(user=editor)
+        role = all_roles["viewer"]
+        original = list(role.permissions)
+
+        response = client.patch(
+            f"/api/v1/admin/roles/{role.id}/",
             {"permissions": ["aircraft.view", "users.delete"]},  # Try to add dangerous perm
             format="json",
         )
 
-        # Should either fail or ignore permission changes
-        if response.status_code == status.HTTP_200_OK:
-            result = response.json()
-            # System role permissions should not be changed
-            assert "users.delete" not in result["permissions"]
-        else:
-            assert response.status_code in [status.HTTP_403_FORBIDDEN, status.HTTP_400_BAD_REQUEST]
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        role.refresh_from_db()
+        assert role.permissions == original
+        assert "users.delete" not in role.permissions
 
     def test_can_update_custom_role_display_name(self, superadmin_client, db):
         """Can update display name and description of a custom role."""
@@ -900,8 +928,8 @@ class TestAPIKeyList:
 class TestAPIKeyCreate:
     """Tests for POST /api/v1/admin/api-keys - create API key."""
 
-    def test_create_api_key_for_user(self, superadmin_client, create_user, all_roles):
-        """Create API key for a user."""
+    def test_create_api_key_for_user(self, superuser_client, create_user, all_roles):
+        """A superuser can create an API key bound to another user."""
         user, _ = create_user("key_create_user", role=all_roles["operator"])
 
         data = {
@@ -910,7 +938,7 @@ class TestAPIKeyCreate:
             "scopes": ["aircraft.view", "alerts.view"],
         }
 
-        response = superadmin_client.post("/api/v1/admin/api-keys/", data, format="json")
+        response = superuser_client.post("/api/v1/admin/api-keys/", data, format="json")
 
         assert response.status_code == status.HTTP_201_CREATED
         result = response.json()
@@ -921,12 +949,12 @@ class TestAPIKeyCreate:
         assert "scopes" in result
         assert "aircraft.view" in result["scopes"]
 
-    def test_api_key_only_shown_on_creation(self, superadmin_client, create_user, all_roles):
+    def test_api_key_only_shown_on_creation(self, superuser_client, create_user, all_roles):
         """API key is only returned at creation time."""
         user, _ = create_user("key_once_user", role=all_roles["operator"])
 
         # Create key
-        create_response = superadmin_client.post(
+        create_response = superuser_client.post(
             "/api/v1/admin/api-keys/",
             {
                 "user_id": user.id,
@@ -940,12 +968,12 @@ class TestAPIKeyCreate:
 
         # Get key details - should NOT include full key
         key_id = create_response.json()["id"]
-        get_response = superadmin_client.get(f"/api/v1/admin/api-keys/{key_id}/")
+        get_response = superuser_client.get(f"/api/v1/admin/api-keys/{key_id}/")
 
         if get_response.status_code == status.HTTP_200_OK:
             assert created_key not in str(get_response.json())
 
-    def test_create_api_key_with_expiration(self, superadmin_client, create_user, all_roles):
+    def test_create_api_key_with_expiration(self, superuser_client, create_user, all_roles):
         """Create API key with expiration date."""
         user, _ = create_user("key_expiry_user", role=all_roles["operator"])
         expires = timezone.now() + timedelta(days=90)
@@ -956,13 +984,13 @@ class TestAPIKeyCreate:
             "expires_at": expires.isoformat(),
         }
 
-        response = superadmin_client.post("/api/v1/admin/api-keys/", data, format="json")
+        response = superuser_client.post("/api/v1/admin/api-keys/", data, format="json")
 
         assert response.status_code == status.HTTP_201_CREATED
         result = response.json()
         assert result["expires_at"] is not None
 
-    def test_create_api_key_with_scopes(self, superadmin_client, create_user, all_roles):
+    def test_create_api_key_with_scopes(self, superuser_client, create_user, all_roles):
         """Create API key with specific scopes."""
         user, _ = create_user("key_scopes_user", role=all_roles["operator"])
 
@@ -972,11 +1000,48 @@ class TestAPIKeyCreate:
             "scopes": ["aircraft.view"],  # Limited scope
         }
 
-        response = superadmin_client.post("/api/v1/admin/api-keys/", data, format="json")
+        response = superuser_client.post("/api/v1/admin/api-keys/", data, format="json")
 
         assert response.status_code == status.HTTP_201_CREATED
         result = response.json()
         assert result["scopes"] == ["aircraft.view"]
+
+    def test_non_superuser_cannot_create_api_key_for_another_user(self, superadmin_client, create_user, all_roles):
+        """Only a superuser may mint a key bound to someone else's account."""
+        user, _ = create_user("key_other_user", role=all_roles["operator"])
+
+        response = superadmin_client.post(
+            "/api/v1/admin/api-keys/",
+            {"user_id": user.id, "name": "Not Mine"},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert not APIKey.objects.filter(user=user).exists()
+
+    def test_non_superuser_can_create_own_api_key(self, superadmin_client, superadmin_user):
+        """A non-superuser can create a key for their own account."""
+        response = superadmin_client.post(
+            "/api/v1/admin/api-keys/",
+            {"name": "My Key", "scopes": ["aircraft.view"]},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_201_CREATED
+        assert response.json()["user_id"] == superadmin_user.id
+
+    def test_api_key_scopes_cannot_exceed_owner_permissions(self, superuser_client, create_user, all_roles):
+        """Scopes are bounded by the owning user's permissions, whoever creates the key."""
+        user, _ = create_user("key_excess_user", role=all_roles["viewer"])
+
+        response = superuser_client.post(
+            "/api/v1/admin/api-keys/",
+            {"user_id": user.id, "name": "Too Broad", "scopes": ["users.delete"]},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert not APIKey.objects.filter(user=user).exists()
 
 
 @pytest.mark.django_db
@@ -1491,12 +1556,12 @@ class TestAdminAuditLogging:
 
             assert response.status_code == status.HTTP_204_NO_CONTENT
 
-    def test_api_key_creation_is_logged(self, superadmin_client, create_user, all_roles):
+    def test_api_key_creation_is_logged(self, superuser_client, create_user, all_roles):
         """API key creation is logged."""
         user, _ = create_user("key_log_user", role=all_roles["operator"])
 
         with patch("skyspy.api.admin.logger"):
-            response = superadmin_client.post(
+            response = superuser_client.post(
                 "/api/v1/admin/api-keys/",
                 {
                     "user_id": user.id,

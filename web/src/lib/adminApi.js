@@ -4,7 +4,7 @@
 // localStorage rather than going through lib/api.js's apiRequest (which is
 // cookie/anon-scoped and never sends Authorization).
 
-import { ACCESS_TOKEN_KEY } from '../contexts/auth/tokenStorage';
+import { authFetch } from './tokenRefresh';
 
 const API_BASE = '/api/v1';
 
@@ -27,15 +27,6 @@ function parseError(data, status) {
   return parts.length ? parts.join('; ') : `HTTP ${status}`;
 }
 
-function authHeaders() {
-  const headers = { 'Content-Type': 'application/json' };
-  // The app stores the JWT under ACCESS_TOKEN_KEY ('skyspy_access_token');
-  // fall back to the legacy 'access_token' for safety.
-  const token = localStorage.getItem(ACCESS_TOKEN_KEY) || localStorage.getItem('access_token');
-  if (token) headers.Authorization = `Bearer ${token}`;
-  return headers;
-}
-
 async function request(path, { method = 'GET', body, params } = {}) {
   let url = `${API_BASE}${path}`;
   if (params) {
@@ -47,9 +38,10 @@ async function request(path, { method = 'GET', body, params } = {}) {
     if (s) url += `?${s}`;
   }
 
-  const res = await fetch(url, {
+  // authFetch attaches the bearer and refreshes + replays once on a 401.
+  const res = await authFetch(url, {
     method,
-    headers: authHeaders(),
+    headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
     body: body && method !== 'GET' ? JSON.stringify(body) : undefined,
   });

@@ -397,11 +397,7 @@ func (m *Model) renderTargetList() string {
 
 		alt := dashPlaceholder
 		if target.HasAlt {
-			if target.Altitude >= 1000 {
-				alt = fmt.Sprintf("%d", target.Altitude/100)
-			} else if target.Altitude == 0 {
-				alt = "GND"
-			}
+			alt = formatFlightLevel(target.Altitude)
 		}
 
 		dist := "-"
@@ -1373,4 +1369,21 @@ func (m *Model) renderAlertRulesPanel() string {
 	sb.WriteString(textDim.Render("  [A] Toggle alerts  [R/Esc] Close"))
 
 	return sb.String()
+}
+
+// formatFlightLevel renders an altitude (feet) for the target list in hundreds
+// of feet, flight-level style: 35000 -> "350", 800 -> "008", 0 -> "GND".
+// Low and below-sea-level altitudes are shown rather than hidden behind a dash.
+func formatFlightLevel(altitude int) string {
+	switch {
+	case altitude == 0:
+		return "GND"
+	case altitude >= 1000:
+		return fmt.Sprintf("%d", altitude/100)
+	case altitude > 0:
+		return fmt.Sprintf("%03d", altitude/100)
+	default:
+		// Negative pressure altitude (high QNH / below sea level airports).
+		return fmt.Sprintf("-%02d", -altitude/100)
+	}
 }

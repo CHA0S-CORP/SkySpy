@@ -633,6 +633,7 @@ function MapView({
   useEffect(() => {
     if (isPlayback) {
       trackHistoryRef.current = {};
+      setTrackHistory({});
       setShortTrackHistory({});
     }
   }, [isPlayback]);
@@ -1379,6 +1380,7 @@ function MapView({
       setRadarRange,
       setMeasurementPoints,
       setSelectedAircraft,
+      selectAircraft,
       setHoverInfo,
       setShowFpsCounter,
       toggleQuickFilterBar,
@@ -1453,6 +1455,7 @@ function MapView({
     selectedAircraft,
     wsRequest,
     wsConnected,
+    paused: isPlayback,
   });
 
   // Draw track history canvas when selected aircraft or history changes
@@ -2027,6 +2030,19 @@ function MapView({
     }
   }
 
+  // Pan the Pro scope so a lat/lon sits at screen center. Same projection as the
+  // follow-aircraft pan in hooks/useProPan.js (and latLonToScreen in useCanvasDraw).
+  function panProToLatLon(lat, lon) {
+    if (!setProPanOffset || !canvasRef.current) return;
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const pixelsPerNm = (Math.min(rect.width, rect.height) * 0.45) / radarRange;
+    const nmY = (lat - feederLat) * 60;
+    const nmX = (lon - feederLon) * 60 * Math.cos((feederLat * Math.PI) / 180);
+    setFollowingAircraft(null);
+    setProPanOffset({ x: -(nmX * pixelsPerNm), y: nmY * pixelsPerNm });
+  }
+
   // Center map on a watched aircraft
   const centerOnWatchedAircraft = useCallback(
     (entry) => {
@@ -2224,6 +2240,7 @@ function MapView({
                       setSelectedAirspace,
                       setSelectedTaf,
                       setSelectedSigmet,
+                      getSigmetAtPoint,
                       getAirmetAtPoint,
                       setSelectedAirmet,
                       setPopupPosition,
@@ -2862,18 +2879,21 @@ function MapView({
           onUnacknowledge={unacknowledgeAdvisory}
           onShowOnMap={(adv) => {
             setSelectedAdvisoryId(adv.id);
-            // Center map on advisory polygon centroid if available
-            if (adv.polygon && adv.polygon.length > 0) {
-              const lats = adv.polygon.map((p) => p[1]);
-              const lons = adv.polygon.map((p) => p[0]);
+            // Center map on advisory polygon centroid if available. polygon is
+            // either a flat [[lon, lat], ...] array or GeoJSON
+            // { type: 'Polygon', coordinates: [[[lon, lat], ...]] } (see drawOverlays).
+            let coords = adv.polygon;
+            if (adv.polygon?.type === 'Polygon' && adv.polygon?.coordinates?.[0]) {
+              coords = adv.polygon.coordinates[0];
+            } else if (adv.polygon?.coordinates) {
+              coords = adv.polygon.coordinates;
+            }
+            if (Array.isArray(coords) && coords.length > 0) {
+              const lats = coords.map((p) => (Array.isArray(p) ? p[1] : p?.lat));
+              const lons = coords.map((p) => (Array.isArray(p) ? p[0] : p?.lon));
               const centerLat = (Math.min(...lats) + Math.max(...lats)) / 2;
               const centerLon = (Math.min(...lons) + Math.max(...lons)) / 2;
-              // Pan pro mode to show the advisory
-              if (setProPanOffset) {
-                const dx = (centerLon - feederLon) * 60; // rough nm conversion
-                const dy = (feederLat - centerLat) * 60;
-                setProPanOffset({ x: dx * 2, y: dy * 2 });
-              }
+              panProToLatLon(centerLat, centerLon);
             }
           }}
           onRefresh={refreshAdvisories}
@@ -2898,13 +2918,8 @@ function MapView({
           onShowOnMap={(notam) => {
             setSelectedNotamId(notam.notam_id || notam.id);
             // Center map on NOTAM location if available
-            if (notam.latitude && notam.longitude) {
-              // Pan pro mode to show the NOTAM
-              if (setProPanOffset) {
-                const dx = (notam.longitude - feederLon) * 60; // rough nm conversion
-                const dy = (feederLat - notam.latitude) * 60;
-                setProPanOffset({ x: dx * 2, y: dy * 2 });
-              }
+            if (notam.latitude != null && notam.longitude != null) {
+              panProToLatLon(Number(notam.latitude), Number(notam.longitude));
             }
           }}
           onRefresh={refreshNotams}

@@ -118,6 +118,45 @@ class AircraftHandlerMixin:
             pass
         return (-180.0, -90.0, 180.0, 90.0)
 
+    @classmethod
+    def _bbox_envelopes(cls, bbox) -> list:
+        """Normalise a client viewport into 1-2 valid (w, s, e, n) envelopes.
+
+        Leaflet reports unwrapped longitudes (a view straddling the antimeridian
+        is e.g. west=170, east=190) and a client may send swapped or non-finite
+        bounds. Latitudes are clamped and ordered; longitudes are wrapped into
+        [-180, 180]; a viewport crossing the antimeridian becomes two envelopes
+        (one each side) instead of the complement of the view. Anything
+        unusable falls back to the whole world.
+        """
+        import math
+
+        world = [(-180.0, -90.0, 180.0, 90.0)]
+        w, s, e, n = cls._parse_bbox(bbox)
+        if not all(math.isfinite(v) for v in (w, s, e, n)):
+            return world
+
+        s, n = max(-90.0, min(90.0, s)), max(-90.0, min(90.0, n))
+        if s > n:
+            s, n = n, s
+
+        if e - w >= 360.0:
+            return [(-180.0, s, 180.0, n)]
+
+        def wrap(lon: float) -> float:
+            return ((lon + 180.0) % 360.0) - 180.0
+
+        # Keep an exact +180 edge at +180 (the modulo would fold it to -180).
+        w2 = 180.0 if w == 180.0 else wrap(w)
+        e2 = 180.0 if e == 180.0 else wrap(e)
+        if w2 <= e2:
+            return [(w2, s, e2, n)]
+        # Crosses the antimeridian: split at the dateline. Skip a zero-width
+        # half (an edge sitting exactly on the dateline) - a degenerate polygon
+        # is invalid geometry.
+        halves = [(w2, s, 180.0, n), (-180.0, s, e2, n)]
+        return [half for half in halves if half[0] < half[2]] or [(-180.0, s, 180.0, n)]
+
     @sync_to_async
     def _get_aircraft_clusters(self, params: dict):
         """Server-side map clustering over LiveAircraftPosition.
@@ -126,8 +165,9 @@ class AircraftHandlerMixin:
         bbox. Low zoom: ST_ClusterDBSCAN groups (centroid + count + bbox), with
         `eps` (degrees) shrinking as zoom rises.
         """
-        from django.contrib.gis.geos import Polygon
+        from django.contrib.gis.geos import GEOSException, Polygon
         from django.db import DatabaseError, connection
+        from django.db.models import Q
 
         from skyspy.models import LiveAircraftPosition
 
@@ -135,16 +175,32 @@ class AircraftHandlerMixin:
             zoom = float(params.get("zoom", 0))
         except (TypeError, ValueError):
             zoom = 0.0
-        w, s, e, n = self._parse_bbox(params.get("bbox"))
+        import math
+
+        if not math.isfinite(zoom):
+            zoom = 0.0
+        envelopes = self._bbox_envelopes(params.get("bbox"))
 
         threshold = getattr(settings, "MAP_CLUSTER_ZOOM_THRESHOLD", 8)
         max_points = getattr(settings, "MAP_CLUSTER_MAX_POINTS", 2000)
 
+        # Only rows refreshed within the TTL count as live. The cold-path prune
+        # normally removes older rows, but it cannot run while the worker or the
+        # feed is down - without this filter the map would keep showing the last
+        # known traffic forever.
+        ttl = getattr(settings, "LIVE_POSITION_TTL", 90)
+        live_cutoff = timezone.now() - timedelta(seconds=ttl)
+
         try:
             if zoom >= threshold:
-                envelope = Polygon.from_bbox((w, s, e, n))
-                envelope.srid = 4326
-                qs = LiveAircraftPosition.objects.filter(geom__within=envelope)[:max_points]
+                within = Q()
+                for bounds in envelopes:
+                    envelope = Polygon.from_bbox(bounds)
+                    envelope.srid = 4326
+                    # `intersects` (not `within`) so points exactly on the split
+                    # edge at the antimeridian are not lost.
+                    within |= Q(geom__intersects=envelope)
+                qs = LiveAircraftPosition.objects.filter(within, updated_at__gte=live_cutoff)[:max_points]
                 aircraft = [
                     {
                         "hex": r.icao_hex,
@@ -163,7 +219,11 @@ class AircraftHandlerMixin:
 
             eps_base = float(getattr(settings, "MAP_CLUSTER_EPS_BASE", 0.4))
             eps = eps_base / (2 ** max(0, zoom - 3))
-            sql = """
+            envelope_sql = " OR ".join(["geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)"] * len(envelopes))
+            envelope_params = [v for bounds in envelopes for v in bounds]
+            # envelope_sql is built only from a fixed fragment repeated 1-2 times;
+            # every client value is passed as a bound parameter.
+            sql = f"""
                 SELECT ST_Y(ST_Centroid(ST_Collect(geom))) AS lat,
                        ST_X(ST_Centroid(ST_Collect(geom))) AS lon,
                        COUNT(*) AS cnt,
@@ -172,19 +232,19 @@ class AircraftHandlerMixin:
                 FROM (
                     SELECT geom, ST_ClusterDBSCAN(geom, eps := %s, minpoints := 1) OVER () AS cid
                     FROM live_aircraft_positions
-                    WHERE geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
+                    WHERE updated_at >= %s AND ({envelope_sql})
                 ) t
                 GROUP BY cid
             """
             with connection.cursor() as cur:
-                cur.execute(sql, [eps, w, s, e, n])
+                cur.execute(sql, [eps, live_cutoff, *envelope_params])
                 rows = cur.fetchall()
             clusters = [
                 {"lat": lat, "lon": lon, "count": cnt, "bbox": [cs, cw, cn, ce]}
                 for (lat, lon, cnt, cs, cw, cn, ce) in rows
             ]
             return {"clustered": True, "clusters": clusters, "count": sum(c["count"] for c in clusters)}
-        except DatabaseError:
+        except (DatabaseError, GEOSException):
             logger.warning("aircraft-clusters query failed", exc_info=True)
             return {"clustered": zoom < threshold, "clusters": [], "aircraft": [], "count": 0}
 

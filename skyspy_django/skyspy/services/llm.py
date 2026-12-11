@@ -282,6 +282,26 @@ class LLMClient:
                 # OpenAI returns {"data": [{"index": i, "embedding": [...]}, ...]}
                 items = sorted(data.get("data", []), key=lambda x: x.get("index", 0))
                 vectors = [it["embedding"] for it in items]
+                # The pgvector columns are fixed at EMBEDDING_DIM. A model that
+                # returns another size (EMBEDDING_MODEL changed without the dim)
+                # is a permanent misconfig: every insert/search would be rejected
+                # by Postgres AFTER we paid for the embedding. Treat it like the
+                # 4xx case — open the circuit and report "no embeddings" so
+                # indexing stores text only and search falls back to keywords.
+                expected_dim = int(getattr(settings, "EMBEDDING_DIM", 0) or 0)
+                sizes = [len(v) if isinstance(v, (list, tuple)) else -1 for v in vectors]
+                bad_dim = next((n for n in sizes if n != expected_dim), None)
+                if expected_dim and bad_dim is not None:
+                    _embed_disabled_until = time.monotonic() + _EMBED_DISABLED_COOLDOWN
+                    logger.warning(
+                        "Embedding dimension mismatch: model %r returned %s-d vectors but EMBEDDING_DIM=%s; "
+                        "disabling embeddings for %ss (fix EMBEDDING_MODEL/EMBEDDING_DIM).",
+                        model,
+                        bad_dim,
+                        expected_dim,
+                        int(_EMBED_DISABLED_COOLDOWN),
+                    )
+                    return None
                 if len(vectors) == len(texts):
                     if "usage" in data:
                         _stats["total_tokens"] += data["usage"].get("total_tokens", 0)

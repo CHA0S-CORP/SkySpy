@@ -17,6 +17,8 @@ import logging
 import re
 from typing import Any
 
+from django.conf import settings
+
 logger = logging.getLogger(__name__)
 
 # The authenticated user driving the current request, set by the agent before it
@@ -53,13 +55,30 @@ _MAX_RESULT_CHARS = 6000
 _COMPACT_WINDOW_THRESHOLD = 16000
 _COMPACT_RESULT_CHARS = 1200
 
+# Cache key holding the model window the agent auto-detected from the endpoint
+# (agent._detect_context_window writes it; shared here so both modules agree).
+CTX_DETECT_CACHE_KEY = "assistant:detected_context_window"
+
+
+def _effective_context_window() -> int:
+    """The model window compact mode keys on: the explicit ASSISTANT_CONTEXT_WINDOW,
+    else (when auto-detect is on) the value the agent already probed and cached.
+    Reads the cache only — a tool must never trigger the endpoint probe itself; the
+    agent probes at build time, before any tool runs. 0 = unknown/assume large."""
+    window = int(getattr(settings, "ASSISTANT_CONTEXT_WINDOW", 0) or 0)
+    if window or not getattr(settings, "ASSISTANT_CONTEXT_WINDOW_AUTO", True):
+        return window
+    from django.core.cache import cache
+
+    return int(cache.get(CTX_DETECT_CACHE_KEY) or 0)
+
 
 def _max_result_chars() -> int:
     try:
         from django.conf import settings
 
         configured = int(getattr(settings, "ASSISTANT_MAX_RESULT_CHARS", _MAX_RESULT_CHARS))
-        window = int(getattr(settings, "ASSISTANT_CONTEXT_WINDOW", 0) or 0)
+        window = _effective_context_window()
         if 0 < window <= _COMPACT_WINDOW_THRESHOLD:
             return min(configured, _COMPACT_RESULT_CHARS)
         return configured
@@ -83,14 +102,71 @@ def _guarded(fn):
     return wrapper
 
 
+def _dumps(obj: Any) -> str:
+    return json.dumps(obj, default=str, separators=(",", ":"))
+
+
+def _fits(obj: Any) -> bool:
+    """True when ``obj`` serializes within the per-tool result cap."""
+    try:
+        return len(_dumps(obj)) <= _max_result_chars()
+    except (TypeError, ValueError):
+        return True  # unserializable — let _json report it
+
+
+def _decimate(seq: list) -> list:
+    """Drop every other element but always keep the last (a path keeps its end)."""
+    if len(seq) <= 2:
+        return seq
+    out = seq[::2]
+    if out[-1] is not seq[-1]:
+        out.append(seq[-1])
+    return out
+
+
+def _shrink_lists(obj: dict, cap: int) -> str | None:
+    """Fit an oversized dict result under ``cap`` by trimming the tail of its
+    largest top-level list(s), keeping the result a real JSON object.
+
+    The app renders maps/photos/radar commands/sources by parsing the SAME
+    observation the model sees, so wrapping an oversized result in an opaque
+    string preview silently dropped those renders. Tools sort most-relevant
+    first, so trimming the tail keeps the best rows. Returns None when the dict
+    has no list to trim or still doesn't fit (caller falls back to a preview)."""
+    lists = {k: v for k, v in obj.items() if isinstance(v, list) and len(v) > 1}
+    if not lists:
+        return None
+    work = dict(obj)
+    omitted: dict[str, int] = {}
+    for _ in range(200):  # each pass drops >=1 row from one list, so this terminates
+        key = max(lists, key=lambda k: len(_dumps(work[k])))
+        cur = work[key]
+        if len(cur) <= 1:
+            return None
+        keep = max(1, (len(cur) * 3) // 4)
+        omitted[key] = len(obj[key]) - keep
+        work[key] = cur[:keep]
+        candidate = {**work, "_truncated": True, "_omitted": omitted}
+        text = _dumps(candidate)
+        if len(text) <= cap:
+            return text
+    return None
+
+
 def _json(obj: Any) -> str:
     """Serialize a tool result compactly, trimming if oversized."""
     try:
-        text = json.dumps(obj, default=str, separators=(",", ":"))
+        text = _dumps(obj)
     except (TypeError, ValueError) as e:
         return json.dumps({"error": f"unserializable result: {e}"})
     cap = _max_result_chars()
     if len(text) > cap:
+        # Prefer a structure-preserving trim (shorter lists) so the model still
+        # gets real JSON and the app can still render maps/photos/sources from it.
+        if isinstance(obj, dict):
+            shrunk = _shrink_lists(obj, cap)
+            if shrunk is not None:
+                return shrunk
         # Wrap the trimmed content as a JSON *string* so the result stays valid
         # JSON (the old sentinel append produced un-parseable output, which the
         # model — and json.loads — choked on). Shave the preview until the whole
@@ -717,6 +793,7 @@ def _resolve_to_hex(identifier: str) -> str | None:
     return n_hex.upper() if n_hex else None
 
 
+@_guarded
 def fetch_airframe_photo(aircraft: str, force: bool = False) -> str:
     """Show/display a photo of an aircraft — call this to let the user SEE a plane,
     given its ICAO hex, tail number, or callsign/flight number (e.g. 'A1B2C3',
@@ -797,7 +874,10 @@ def find_sightings(identifier: str, hours: int = 24) -> str:
         return _json({"error": "identifier required"})
     since = timezone.now() - timezone.timedelta(hours=_clamp_hours(hours, hi=168))
     qs = AircraftSighting.objects.filter(timestamp__gte=since)
-    qs = qs.filter(icao_hex=ident) if len(ident) == 6 and " " not in ident else qs.filter(callsign=ident)
+    # Only a real 6-hex-digit string is an ICAO hex — most airline callsigns are
+    # also 6 chars (UAL123), and treating those as a hex always found nothing.
+    is_hex = bool(re.fullmatch(r"[0-9A-F]{6}", ident))
+    qs = qs.filter(icao_hex=ident) if is_hex else qs.filter(callsign=ident)
     agg = qs.aggregate(
         count=Count("id"),
         first_seen=Min("timestamp"),
@@ -1022,20 +1102,28 @@ def aircraft_track(identifier: str, hours: int = 6, points: int = 60) -> str:
             "altitude": r["altitude_baro"],
             "track": r["track"],
             "vertical_rate": r["vertical_rate"],
-            "ts": r["timestamp"],
+            "ts": r["timestamp"].strftime("%Y-%m-%dT%H:%M:%SZ")
+            if hasattr(r["timestamp"], "strftime")
+            else r["timestamp"],
         }
         for r in sampled
     ]
-    return _json(
-        {
-            "identifier": identifier,
-            "icao_hex": hex_code,
-            "hours": hrs,
-            "point_count": total,
-            "pattern": _track_pattern(track),
-            "track": track,
-        }
-    )
+    result = {
+        "identifier": identifier,
+        "icao_hex": hex_code,
+        "hours": hrs,
+        "point_count": total,
+        # Behavior flags come from the full sampled path, before any thinning below.
+        "pattern": _track_pattern(track),
+        "track": track,
+    }
+    # A path must stay a path: thin it evenly (keeping both ends) until it fits
+    # the result cap, rather than letting _json cut its tail off (or, before,
+    # wrap it in an unparseable preview — which dropped the map entirely).
+    while len(result["track"]) > 8 and not _fits(result):
+        result["track"] = _decimate(result["track"])
+        result["downsampled"] = True
+    return _json(result)
 
 
 @_guarded
@@ -1092,17 +1180,23 @@ def plot_tracks(identifiers: str, hours: int = 6) -> str:
             }
         )
     label = f"Tracks: {', '.join(t['cs'] for t in tracks.values())}"
-    return _json(
-        {
-            "label": label[:120],
-            "hours": hrs,
-            "count": len(tracks),
-            "tracks": tracks,
-            "view": "fit",
-            "unresolved": unresolved or None,
-            "no_track": empty or None,
-        }
-    )
+    result = {
+        "label": label[:120],
+        "hours": hrs,
+        "count": len(tracks),
+        "tracks": tracks,
+        "view": "fit",
+        "unresolved": unresolved or None,
+        "no_track": empty or None,
+    }
+    # Thin every path evenly until the payload fits the cap (tight in compact
+    # mode) — the radar_tracks render is parsed from this same observation.
+    while not _fits(result) and any(len(t["pts"]) > 4 for t in tracks.values()):
+        for t in tracks.values():
+            if len(t["pts"]) > 4:
+                t["pts"] = _decimate(t["pts"])
+        result["downsampled"] = True
+    return _json(result)
 
 
 @_guarded
@@ -2165,6 +2259,163 @@ TOOL_FUNCS = [fn for _cat, fns in TOOL_GROUPS for fn in fns]
 _TOOL_CATEGORY = {fn.__name__: cat for cat, fns in TOOL_GROUPS for fn in fns}
 
 
+# --- Query-time tool retrieval (category routing) ------------------------------
+# Binding all ~53 tool schemas on every request dominates the assistant's input-
+# token cost — worst on small (compact-mode) context windows where the schemas
+# alone can crowd out the question. When ASSISTANT_TOOL_RETRIEVAL is on, we bind
+# only the tools whose category keywords hit the query (plus a small always-on
+# core), and fall back to the FULL toolset whenever the query matches nothing or
+# spans nearly everything. Routing therefore only ever NARROWS a query with a
+# clear, specific intent — it never drops a tool a plain query obviously needs.
+
+# Always bound regardless of routing: cheap identity/grounding tools nearly every
+# question benefits from (resolve a hex/tail, ground answers in the live picture,
+# describe a specific airframe).
+_ALWAYS_ON_TOOLS = ("live_traffic_summary", "lookup_airframe", "aircraft_dossier")
+
+# Cross-category chain adjacency: a matched category also pulls in the categories
+# it commonly chains into at runtime, which the question's surface words don't
+# name. Almost every mis-prune is "the answer drilled into a specific aircraft
+# and the one-aircraft tools weren't bound" — so analytics/search/live-traffic
+# questions all carry "one aircraft" along.
+#
+# "one aircraft" chains the other way too: a question about a specific aircraft
+# routinely needs the live picture (radar_filter / live_aircraft_map — "show all
+# GA aircraft") and the reference tools (airspace_near, military_reference,
+# elevation_at, decode_squawk — "what airspace is that plane in"). Without this
+# the system prompt's own worked examples lost tools they tell the model to call.
+# Adjacency is NOT transitive (only the directly matched categories expand).
+_CATEGORY_ADJACENCY: dict[str, set[str]] = {
+    "live traffic": {"one aircraft"},
+    "analytics": {"one aircraft"},
+    "search & records": {"one aircraft"},
+    "one aircraft": {"live traffic", "aviation reference"},
+}
+
+# Per-category trigger keywords, matched case-insensitively on WORD BOUNDARIES
+# (with an optional plural) — not naive substring, which mis-fired on
+# country→"count", oregon→"reg", misfire→"fire", window→"wind", brainstorm→
+# "storm", interest→"rest". A keyword may sensibly appear in more than one
+# category (matches union). Include the -ly/-ing/-ed variants explicitly, since
+# the plural suffix alone won't catch them.
+# Keep the keyword table compact (a few keywords per line) rather than one per line.
+# fmt: off
+_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "live traffic": (
+        "live", "now", "current", "currently", "nearby", "near me", "overhead",
+        "airborne", "in the air", "flying", "traffic", "radar", "closest",
+        "nearest", "approaching", "inbound", "threat", "right now",
+        # radar_filter(emergency=...) / threat_assessment / map asks.
+        "emergency", "emergencies", "suspicious", "surveillance", "following",
+        "watching me", "on the map",
+    ),
+    "analytics": (
+        "how many", "how much", "busiest", "busy", "stat", "stats", "statistic",
+        "trend", "pattern", "coverage", "activity", "compare", "comparison",
+        "correlation", "breakdown", "geographic", "distribution", "count",
+        "total", "volume", "hourly", "daily", "weekly", "antenna", "rssi",
+        "average", "peak",
+        # Rankings (busiest_tails: "which plane flew the most today"). Phrases,
+        # not a bare "most"/"top" — a generic lone hit would prune a broad query.
+        "flew the most", "most flights", "most unique", "most active",
+        "most often", "rank", "ranked", "ranking",
+    ),
+    "one aircraft": (
+        "tail", "registration", "reg", "hex", "callsign", "aircraft", "plane",
+        "airplane", "jet", "helicopter", "airframe", "photo", "picture", "image",
+        "route", "schedule", "flight", "track", "tracking", "path", "trajectory",
+        "owner", "owns", "operator", "operates", "dossier", "law enforcement",
+        "police", "military", "n-number", "sighting", "spotted",
+        # Flight-behavior words (aircraft_track / detect_unusual_patterns /
+        # identify_law_enforcement): "is N425SC circling my neighborhood?".
+        "circling", "circle", "orbiting", "orbit", "loitering", "loiter",
+        "hovering", "holding", "surveying", "survey",
+    ),
+    "weather & hazards": (
+        "weather", "metar", "taf", "wind", "turbulence", "turbulent", "pirep",
+        "wildfire", "fire", "hazard", "advisory", "advisories", "sigmet",
+        "airmet", "notam", "condition", "forecast", "icing", "storm",
+        "temperature", "visibility", "tfr", "restriction", "bumpy", "vfr", "ifr",
+    ),
+    "aviation reference": (
+        "squawk", "squawking", "squawked", "decode", "transponder", "airspace",
+        "class b", "class c", "class d", "navaid", "vor", "ndb", "waypoint",
+        "airway", "enroute", "elevation", "terrain", "altitude", "agl", "fix",
+        "moa", "restricted",
+    ),
+    "search & records": (
+        "find", "search", "incident", "accident", "ntsb", "safety event",
+        "emergency", "semantic", "acars", "message", "datalink", "history",
+        "before", "ever seen", "notable", "similar", "past", "record",
+        # semantic_airframe_search lives here: ownership / trust / shell-company
+        # questions must reach it (they used to route to "one aircraft" only).
+        "owner", "owns", "owned", "ownership", "registered", "trust", "shell",
+        "llc",
+    ),
+    # NOTE: no bare "my" / "watching" here. Those matched ordinary phrasing ("over
+    # my house", "is anyone watching me") and, as the ONLY hit, pruned the whole
+    # toolset down to this 2-tool category.
+    "user & station": (
+        "watched", "watchlist", "watch list", "favorite", "alert", "alerting",
+        "alert rule", "my alert", "my rule", "subscribed", "i track", "i watch",
+    ),
+    "developer API": (
+        "api", "endpoint", "rest", "socket", "websocket", "developer",
+        "integrate", "programmatic", "curl",
+    ),
+}
+# fmt: on
+
+# Precompiled boundary patterns: \b<kw>(optional plural)\b, case-insensitive.
+_CATEGORY_PATTERNS: dict[str, tuple[re.Pattern, ...]] = {
+    cat: tuple(re.compile(rf"\b{re.escape(kw)}(?:s|es)?\b", re.IGNORECASE) for kw in kws)
+    for cat, kws in _CATEGORY_KEYWORDS.items()
+}
+
+
+def _match_categories(query: str) -> set[str]:
+    """Categories whose keywords match the query on word boundaries."""
+    q = query or ""
+    return {cat for cat, pats in _CATEGORY_PATTERNS.items() if any(p.search(q) for p in pats)}
+
+
+def _route(query: str | None) -> list:
+    """Pure routing (ignores the enable flag): the tool functions a live prune
+    WOULD bind for ``query`` — matched categories + their chain adjacency + the
+    always-on core, in registry order. Falls back to the full registry when the
+    query matches no category or spans nearly all of them (never prune a broad
+    or unspecific question)."""
+    matched = _match_categories(query or "")
+    if not matched or len(matched) >= len(TOOL_GROUPS) - 1:
+        return list(TOOL_FUNCS)
+    keep = set(matched)
+    for cat in matched:
+        keep |= _CATEGORY_ADJACENCY.get(cat, set())
+    if len(keep) >= len(TOOL_GROUPS) - 1:
+        return list(TOOL_FUNCS)
+    selected = [fn for cat, fns in TOOL_GROUPS for fn in fns if cat in keep or fn.__name__ in _ALWAYS_ON_TOOLS]
+    logger.debug("assistant tool retrieval: %d/%d tools (%s)", len(selected), len(TOOL_FUNCS), ", ".join(sorted(keep)))
+    return selected
+
+
+def select_tool_funcs(query: str | None) -> list:
+    """The tool functions to bind for ``query`` (honors ASSISTANT_TOOL_RETRIEVAL).
+
+    Returns the full registry when retrieval is disabled; otherwise delegates to
+    ``_route`` (which itself falls back to full on an unspecific query).
+    """
+    if not getattr(settings, "ASSISTANT_TOOL_RETRIEVAL", True):
+        return list(TOOL_FUNCS)
+    return _route(query)
+
+
+def would_route_names(query: str | None) -> set[str]:
+    """Names a live prune WOULD bind for ``query``, regardless of the enable
+    flag — used by shadow mode (agent.py) to measure routing recall against the
+    tools actually called on real traffic."""
+    return {fn.__name__ for fn in _route(query)}
+
+
 def _short_description(doc: str | None) -> str:
     """First sentence of a tool docstring, whitespace-collapsed and length-capped —
     the compact-mode tool description, so all tool schemas fit a small window."""
@@ -2202,9 +2453,14 @@ def _validation_handler(fn):
     return _handler
 
 
-def get_tools(compact: bool = False) -> list:
+def get_tools(compact: bool = False, query: str | None = None) -> list:
     """Wrap the plain functions as LangChain StructuredTools (lazy import so this
     module stays importable/testable without LangChain installed).
+
+    When ``query`` is given, category routing (``select_tool_funcs``) binds only
+    the relevant subset — cutting tool-schema tokens — falling back to the full
+    registry when the query is unspecific. With no ``query`` the full registry is
+    wrapped (back-compat for tests/callers).
 
     Each description is prefixed with its ``[category]`` tag as a selection hint.
     In ``compact`` mode descriptions are trimmed to the first sentence so the
@@ -2213,8 +2469,9 @@ def get_tools(compact: bool = False) -> list:
     from the model self-corrects instead of breaking the loop."""
     from langchain_core.tools import StructuredTool
 
+    funcs = select_tool_funcs(query) if query else TOOL_FUNCS
     tools = []
-    for fn in TOOL_FUNCS:
+    for fn in funcs:
         doc = _short_description(fn.__doc__) if compact else " ".join((fn.__doc__ or "").split())
         cat = _TOOL_CATEGORY.get(fn.__name__)
         tools.append(

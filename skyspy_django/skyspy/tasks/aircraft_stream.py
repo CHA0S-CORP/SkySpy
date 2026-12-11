@@ -38,13 +38,17 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 #
 # IMPORTANT DEPLOYMENT CONSTRAINT: these module-level buffers are shared
-# between the producer (stream_aircraft on the `polling` queue) and the
-# consumers (flush_stream_to_database / process_new_aircraft_lookups on the
-# `database` queue, cleanup_stale_aircraft on `default`). This only works
-# because a single gevent worker process consumes all queues. If the queues
-# are ever split across multiple worker processes, the cold-path tasks will
-# see empty buffers and DB persistence/lookups will silently stop - move the
-# buffers to Redis before splitting workers.
+# between the producer (stream_aircraft) and the consumers
+# (flush_stream_to_database / process_new_aircraft_lookups / cleanup_stale_aircraft).
+# They only work when producer AND consumers run in the SAME worker process, so
+# ALL of them are pinned to the `polling` queue (see celery.py task_routes) which
+# a single dedicated realtime worker consumes. When the worker fleet was split
+# into a gevent `realtime` (polling) worker + a threads `io` worker, these
+# cold-path tasks were briefly left on the `database`/`default` queues (io
+# worker) — a DIFFERENT process — so they drained EMPTY buffers and
+# AircraftSighting/track persistence silently stopped. Keep them on `polling`.
+# The proper long-term fix is to move these buffers to Redis so producer and
+# consumers can live in different processes; until then, do NOT re-route them.
 
 # Current aircraft state (hot path - updated on every message)
 _aircraft_state: dict[str, dict] = {}  # icao -> aircraft data
@@ -110,6 +114,26 @@ _previous_aircraft_state_lock = Lock()
 # "ghost" is included so a track flipping to/from ghost (non-ICAO duplicate)
 # propagates over the existing delta channel with no extra wire plumbing.
 TRACKED_FIELDS = {"lat", "lon", "alt", "alt_baro", "gs", "track", "vr", "squawk", "flight", "ghost"}
+
+# Max aircraft per broadcast frame. A dense feed's full list (raw readsb dicts,
+# ~0.5-1 KB each) blows past the ~1 MB Socket.IO frame budget, which drops the
+# client socket. Full updates and delta "added" lists are split into frames of
+# this many aircraft; the client merges them additively, so the event shapes
+# are unchanged. "updated" entries only carry changed fields, so they are far
+# smaller and use a larger chunk.
+BROADCAST_CHUNK_AIRCRAFT = 250
+BROADCAST_CHUNK_UPDATES = 1000
+
+# Recycle the stream greenlet's DB connection this often (seconds). The stream
+# task never returns, so Celery's per-task close_old_connections never runs for
+# it; without this a DB/PgBouncer restart leaves safety + alert evaluation
+# failing with "connection is closed" until the worker is restarted.
+DB_CONNECTION_RECYCLE_INTERVAL = 30
+_last_db_recycle = 0.0
+
+# A connection that stayed up this long (seconds) counts as healthy, so the
+# reconnect error counters start over on its next failure.
+STREAM_HEALTHY_SECONDS = 60
 
 # Cache keys
 CACHE_KEY_AIRCRAFT = "current_aircraft"
@@ -419,9 +443,16 @@ def compute_aircraft_delta(current: list[dict]) -> dict:
         total_changes = len(added) + len(updated) + len(removed)
         total_current = len(current)
 
+        # Store a COPY of the tracked fields, not the live dicts: annotate_ghosts()
+        # mutates the live dicts in place, so holding the same object on both
+        # sides of the next comparison would hide a ghost-flag flip forever.
+        snapshot = {
+            hex_code: {field: ac.get(field) for field in TRACKED_FIELDS} for hex_code, ac in current_by_hex.items()
+        }
+
         if total_current > 0 and total_changes > total_current * 0.5:
             # Update previous state before returning
-            _previous_aircraft_state = current_by_hex.copy()
+            _previous_aircraft_state = snapshot
             return {
                 "full_update": True,
                 "aircraft": current,
@@ -431,7 +462,7 @@ def compute_aircraft_delta(current: list[dict]) -> dict:
             }
 
         # Update previous state with current data
-        _previous_aircraft_state = current_by_hex.copy()
+        _previous_aircraft_state = snapshot
 
         return {
             "full_update": False,
@@ -460,32 +491,49 @@ def broadcast_aircraft_delta(delta: dict, timestamp: str):
         timestamp: ISO timestamp string
     """
     if delta.get("full_update"):
-        # Send full state when too many changes occurred
-        sync_emit(
-            "aircraft:update",
-            {
-                "type": "full",
-                "aircraft": delta["aircraft"],
-                "count": len(delta["aircraft"]),
-                "timestamp": timestamp,
-                "stream": True,
-            },
-            room="topic_aircraft",
-        )
+        # Send full state when too many changes occurred. Split into frames so a
+        # dense feed never exceeds the socket frame budget; the client merges
+        # "full" frames additively and `count` stays the total.
+        aircraft = delta["aircraft"]
+        for chunk in _chunked(aircraft, BROADCAST_CHUNK_AIRCRAFT):
+            sync_emit(
+                "aircraft:update",
+                {
+                    "type": "full",
+                    "aircraft": chunk,
+                    "count": len(aircraft),
+                    "timestamp": timestamp,
+                    "stream": True,
+                },
+                room="topic_aircraft",
+            )
     else:
-        # Send delta update with only changed data
-        sync_emit(
-            "aircraft:update",
-            {
-                "type": "delta",
-                "added": delta.get("added", []),
-                "updated": delta.get("updated", []),
-                "removed": delta.get("removed", []),
-                "timestamp": timestamp,
-                "stream": True,
-            },
-            room="topic_aircraft",
-        )
+        # Send delta update with only changed data. Removals ride on the first
+        # frame; oversized added/updated lists continue in follow-up frames.
+        added_chunks = _chunked(delta.get("added", []), BROADCAST_CHUNK_AIRCRAFT)
+        updated_chunks = _chunked(delta.get("updated", []), BROADCAST_CHUNK_UPDATES)
+        removed = delta.get("removed", [])
+        for i in range(max(len(added_chunks), len(updated_chunks))):
+            sync_emit(
+                "aircraft:update",
+                {
+                    "type": "delta",
+                    "added": added_chunks[i] if i < len(added_chunks) else [],
+                    "updated": updated_chunks[i] if i < len(updated_chunks) else [],
+                    "removed": removed if i == 0 else [],
+                    "timestamp": timestamp,
+                    "stream": True,
+                },
+                room="topic_aircraft",
+            )
+
+
+def _chunked(items: list, size: int) -> list[list]:
+    """Split a list into frames of at most `size`; always at least one frame
+    (possibly empty) so an empty update still emits exactly one message."""
+    if len(items) <= size:
+        return [items]
+    return [items[i : i + size] for i in range(0, len(items), size)]
 
 
 def clear_delta_state():
@@ -503,6 +551,14 @@ def clear_delta_state():
 # ============================================================================
 # Hot Path Functions (optimized for latency)
 # ============================================================================
+
+
+def _first_not_none(*values):
+    """First argument that is not None (0 / 0.0 / "ground" are real values)."""
+    for value in values:
+        if value is not None:
+            return value
+    return None
 
 
 def normalize_aircraft_fast(ac: dict, feeder_lat: float, feeder_lon: float) -> dict:
@@ -533,9 +589,12 @@ def normalize_aircraft_fast(ac: dict, feeder_lat: float, feeder_lon: float) -> d
     flight = ac.get("flight")
     ac["flight"] = flight.strip() if flight else None
 
-    ac["alt"] = ac.get("alt_baro") or ac.get("alt_geom")
-    ac["vr"] = ac.get("baro_rate") or ac.get("geom_rate")
-    ac["military"] = (ac.get("dbFlags", 0) & 1) == 1
+    # `is None` selection, not `or`: 0 is a real value (level flight has
+    # baro_rate 0; a sea-level field has alt_baro 0) and must not be replaced by
+    # the noisier geometric figure.
+    ac["alt"] = _first_not_none(ac.get("alt_baro"), ac.get("alt_geom"))
+    ac["vr"] = _first_not_none(ac.get("baro_rate"), ac.get("geom_rate"))
+    ac["military"] = ((ac.get("dbFlags") or 0) & 1) == 1
     ac["emergency"] = ac.get("squawk") in ("7500", "7600", "7700")
 
     return ac
@@ -694,7 +753,10 @@ def update_state_and_broadcast(batch: list[dict], full_snapshot: bool = True):
         # every cycle (the map churned / "wasn't updating"). Aircraft in the
         # current batch are fresh by definition and must never be pruned here.
         stale_icaos = [
-            icao for icao, ac in _aircraft_state.items() if icao not in current_icaos and ac.get("seen", 0) > 60
+            icao
+            for icao, ac in _aircraft_state.items()
+            # `or 0`: a source may send "seen": null, and None > 60 raises.
+            if icao not in current_icaos and (_num(ac.get("seen")) or 0) > 60
         ]
 
         # Remove both stale and removed aircraft from state
@@ -780,10 +842,13 @@ def update_state_and_broadcast(batch: list[dict], full_snapshot: bool = True):
     # replaces the set; a partial (SSE) batch unions into it so aircraft carried
     # across batches aren't seen as "removed" on the next full snapshot.
     with _previous_icaos_lock:
-        if full_snapshot:
-            _previous_icaos = current_icaos
-        else:
-            _previous_icaos |= current_icaos
+        # Partial batch: union, then drop the aircraft pruned above as stale.
+        # They were broadcast as removed, so they must count as NEW when they
+        # reappear; they are also gone from _aircraft_last_updated, so
+        # cleanup_stale_aircraft can never evict them later - leaving them here
+        # leaks the set.
+        partial_icaos = (_previous_icaos | current_icaos) - set(stale_icaos)
+        _previous_icaos = current_icaos if full_snapshot else partial_icaos
 
     # Buffer for database write (non-blocking append). Count overflow discards
     # (deque drops the oldest silently at maxlen) so the flush task can warn.
@@ -862,6 +927,7 @@ def sync_cache_state():
     # safety/alert failure can never kill the stream loop.
     from skyspy.tasks.aircraft import run_safety_and_alert_checks
 
+    _recycle_db_connections()
     run_safety_and_alert_checks(aircraft_list)
 
     # Broadcast heartbeat with current aircraft count
@@ -869,6 +935,31 @@ def sync_cache_state():
         broadcast_heartbeat(len(aircraft_list), timestamp)
     except Exception as e:  # broad: heartbeat broadcast (sync_emit) must never crash the stream loop
         logger.warning(f"Failed to broadcast heartbeat: {e}")
+
+
+def _recycle_db_connections(force: bool = False):
+    """Drop dead/expired DB connections held by the long-running stream task.
+
+    Throttled to once per DB_CONNECTION_RECYCLE_INTERVAL, and it issues no query
+    itself (Django health-checks lazily on next use), so the 1 Hz sync stays
+    cheap. Connections inside an atomic block are left alone - closing one
+    mid-transaction would poison it.
+    """
+    global _last_db_recycle
+    now = time.monotonic()
+    if not force and (now - _last_db_recycle) < DB_CONNECTION_RECYCLE_INTERVAL:
+        return
+    _last_db_recycle = now
+
+    from django.db import DatabaseError, connections
+
+    for conn in connections.all(initialized_only=True):
+        if conn.in_atomic_block:
+            continue
+        try:
+            conn.close_if_unusable_or_obsolete()
+        except DatabaseError as e:
+            logger.debug(f"DB connection recycle failed: {e}")
 
 
 # ============================================================================
@@ -900,8 +991,6 @@ def _upsert_live_positions(to_write: list):
     Wrapped in its own savepoint + broad guard so a geom/DB failure here never
     poisons the sighting insert or the flush task.
     """
-    from datetime import timedelta
-
     from django.db import DatabaseError, transaction
 
     from skyspy.models import LiveAircraftPosition
@@ -909,8 +998,8 @@ def _upsert_live_positions(to_write: list):
 
     live_by_hex = {}
     for ac in to_write:
-        hexid = (ac.get("hex") or "").upper()
-        if not hexid or ac.get("lat") is None or ac.get("lon") is None:
+        hexid = (ac.get("hex") or "").upper()[:10]
+        if not hexid or _num(ac.get("lat")) is None or _num(ac.get("lon")) is None:
             continue
         live_by_hex[hexid] = ac
 
@@ -919,11 +1008,15 @@ def _upsert_live_positions(to_write: list):
             rows = [
                 LiveAircraftPosition(
                     icao_hex=hexid,
-                    callsign=ac.get("flight"),
+                    callsign=_clip(ac.get("flight"), 10),
                     geom=point_from_latlon(ac.get("lat"), ac.get("lon")),
-                    altitude=_safe_altitude(ac.get("alt_baro")) or _safe_altitude(ac.get("alt_geom")),
-                    track=ac.get("track"),
-                    ground_speed=ac.get("gs"),
+                    # "ground" -> 0 is a real altitude; only fall back to the
+                    # geometric figure when there is no barometric one at all.
+                    altitude=_int_or_none(
+                        _first_not_none(_safe_altitude(ac.get("alt_baro")), _safe_altitude(ac.get("alt_geom")))
+                    ),
+                    track=_num(ac.get("track")),
+                    ground_speed=_num(ac.get("gs")),
                     military=bool(ac.get("military", False)),
                     emergency=bool(ac.get("emergency", False)),
                 )
@@ -946,13 +1039,44 @@ def _upsert_live_positions(to_write: list):
                     ],
                 )
 
-        # Prune rows older than the TTL so clusters reflect only live traffic.
-        ttl = getattr(settings, "LIVE_POSITION_TTL", 90)
-        cutoff = timezone.now() - timedelta(seconds=ttl)
+    except DatabaseError:
+        logger.debug("Live position upsert skipped (DB error)", exc_info=True)
+
+    _prune_live_positions()
+
+
+def _prune_live_positions():
+    """Delete live-position rows older than LIVE_POSITION_TTL.
+
+    Separate from the upsert so it also runs when there is nothing to write -
+    i.e. exactly when the feed has stopped and every row is going stale.
+    """
+    from datetime import timedelta
+
+    from django.db import DatabaseError, transaction
+
+    from skyspy.models import LiveAircraftPosition
+
+    ttl = getattr(settings, "LIVE_POSITION_TTL", 90)
+    cutoff = timezone.now() - timedelta(seconds=ttl)
+    try:
         with transaction.atomic():
             LiveAircraftPosition.objects.filter(updated_at__lt=cutoff).delete()
     except DatabaseError:
-        logger.debug("Live position upsert/prune skipped (DB error)", exc_info=True)
+        logger.debug("Live position prune skipped (DB error)", exc_info=True)
+
+
+def _clip(value, max_len: int):
+    """Stringify + truncate a value for a bounded CharField (None stays None)."""
+    if value is None:
+        return None
+    return str(value)[:max_len]
+
+
+def _int_or_none(value):
+    """Coerce to int for an IntegerField, or None when not numeric."""
+    number = _num(value)
+    return int(number) if number is not None else None
 
 
 @shared_task(bind=True, max_retries=1, ignore_result=True)
@@ -970,8 +1094,6 @@ def flush_stream_to_database(self):
 
     # Grab all buffered data
     with _db_buffer_lock:
-        if not _db_write_buffer:
-            return
         # Take a snapshot and clear buffer
         to_write = list(_db_write_buffer)
         _db_write_buffer.clear()
@@ -986,6 +1108,9 @@ def flush_stream_to_database(self):
         )
 
     if not to_write:
+        # Nothing buffered - the feed is idle or down. Still prune, otherwise the
+        # last known positions would sit in live_aircraft_positions forever.
+        _prune_live_positions()
         return
 
     # Batch insert to database
@@ -993,21 +1118,28 @@ def flush_stream_to_database(self):
         with transaction.atomic():
             sightings = []
             for ac in to_write:
+                # Coerce/clip every feed-supplied value to its column: one
+                # over-long or non-numeric field would otherwise fail the whole
+                # bulk insert, and the requeue below would retry that same
+                # poison row on every flush.
+                lat, lon = _num(ac.get("lat")), _num(ac.get("lon"))
+                if lat is None or lon is None:
+                    continue
                 sighting = AircraftSighting(
-                    icao_hex=ac.get("hex", "").upper(),
-                    callsign=ac.get("flight"),
-                    squawk=ac.get("squawk"),
-                    latitude=ac.get("lat"),
-                    longitude=ac.get("lon"),
-                    altitude_baro=_safe_altitude(ac.get("alt_baro")),
-                    altitude_geom=_safe_altitude(ac.get("alt_geom")),
-                    ground_speed=ac.get("gs"),
-                    track=ac.get("track"),
-                    vertical_rate=ac.get("baro_rate") or ac.get("geom_rate"),
-                    distance_nm=ac.get("distance_nm"),
-                    rssi=ac.get("rssi"),
-                    category=ac.get("category"),
-                    aircraft_type=ac.get("t"),
+                    icao_hex=(_clip(ac.get("hex"), 10) or "").upper(),
+                    callsign=_clip(ac.get("flight"), 10),
+                    squawk=_clip(ac.get("squawk"), 4),
+                    latitude=lat,
+                    longitude=lon,
+                    altitude_baro=_int_or_none(_safe_altitude(ac.get("alt_baro"))),
+                    altitude_geom=_int_or_none(_safe_altitude(ac.get("alt_geom"))),
+                    ground_speed=_num(ac.get("gs")),
+                    track=_num(ac.get("track")),
+                    vertical_rate=_int_or_none(_first_not_none(ac.get("baro_rate"), ac.get("geom_rate"))),
+                    distance_nm=_num(ac.get("distance_nm")),
+                    rssi=_num(ac.get("rssi")),
+                    category=_clip(ac.get("category"), 4),
+                    aircraft_type=_clip(ac.get("t"), 10),
                     is_military=ac.get("military", False),
                     is_emergency=ac.get("emergency", False),
                     source="stream",
@@ -1035,6 +1167,11 @@ def flush_stream_to_database(self):
         # nothing is silently dropped; the deque's maxlen=10000 is the sole
         # loss bound. extendleft(reversed(...)) preserves chronological order.
         with _db_buffer_lock:
+            # extendleft on a full deque silently discards from the RIGHT (the
+            # newest rows) - count those so the loss is reported, not hidden.
+            overflow = len(_db_write_buffer) + len(to_write) - (_db_write_buffer.maxlen or 0)
+            if overflow > 0:
+                _db_buffer_dropped += overflow
             _db_write_buffer.extendleft(reversed(to_write))
 
 
@@ -1187,6 +1324,7 @@ def stream_sse(url: str, feeder_lat: float, feeder_lon: float, batch_ms: int):
 
     logger.info(f"Connecting to SSE stream: {url}")
 
+    response = None
     try:
         # Use requests with stream=True for SSE
         response = requests.get(
@@ -1229,10 +1367,17 @@ def stream_sse(url: str, feeder_lat: float, feeder_lon: float, batch_ms: int):
                 if sse_lines:
                     event_data = parse_sse_event(sse_lines)
                     if event_data:
-                        # Handle aircraft array in SSE data
-                        aircraft_list = event_data.get("aircraft", [])
+                        # Handle aircraft array in SSE data. Check for a bare
+                        # top-level list FIRST (a list has no .get), and treat
+                        # "aircraft": null as empty.
                         if isinstance(event_data, list):
                             aircraft_list = event_data
+                        elif isinstance(event_data, dict):
+                            aircraft_list = event_data.get("aircraft") or []
+                        else:
+                            aircraft_list = []
+                        if not isinstance(aircraft_list, list):
+                            aircraft_list = []
 
                         for ac in aircraft_list:
                             if isinstance(ac, dict) and ac.get("hex"):
@@ -1288,6 +1433,11 @@ def stream_sse(url: str, feeder_lat: float, feeder_lon: float, batch_ms: int):
     except Exception as e:  # broad: log-and-reraise so stream_aircraft's reconnect handler decides recovery
         logger.exception(f"SSE stream error: {e}")
         raise
+    finally:
+        # Release the pooled connection on every exit path; a streamed response
+        # that is never closed leaks its socket on each reconnect.
+        if response is not None:
+            response.close()
 
 
 def stream_tcp(host: str, port: int, feeder_lat: float, feeder_lon: float, batch_ms: int):
@@ -1450,7 +1600,9 @@ def stream_adsbx(feeder_lat: float, feeder_lon: float, poll_interval: float, rad
                             "squawk": parsed.get("squawk"),
                             "emergency": parsed.get("emergency"),
                             "category": parsed.get("category"),
-                            "seen": parsed.get("seen", 0),
+                            # _parse_aircraft always sets the key, so a missing
+                            # upstream value arrives as None - not the default.
+                            "seen": parsed.get("seen") or 0,
                             "rssi": parsed.get("rssi"),
                             "source": "adsbexchange",
                         }
@@ -1607,7 +1759,7 @@ def stream_adsblol(feeder_lat: float, feeder_lon: float, poll_interval: float, r
                     "squawk": ac.get("squawk"),
                     "emergency": ac.get("emergency"),
                     "category": ac.get("category"),
-                    "seen": ac.get("seen", 0),
+                    "seen": ac.get("seen") or 0,
                     "rssi": ac.get("rssi"),
                     "source": name,
                 }
@@ -1616,7 +1768,13 @@ def stream_adsblol(feeder_lat: float, feeder_lon: float, poll_interval: float, r
                 batch.append(normalized)
 
             if batch:
-                update_state_and_broadcast(batch)
+                # NOT a full snapshot: each poll comes from a different network
+                # with different coverage. Diffing one source's list against the
+                # previous source's would mark every aircraft the new source
+                # lacks as "removed" and re-add it on the next poll (map flap,
+                # and safety/alert evaluation losing it every other cycle).
+                # Departures are handled by the stale timers instead.
+                update_state_and_broadcast(batch, full_snapshot=len(sources) == 1)
                 total_aircraft += len(batch)
 
             polls_completed += 1
@@ -1712,60 +1870,79 @@ def stream_aircraft(self):
     # This prevents stale data from previous runs affecting delta calculations
     clear_delta_state()
 
-    consecutive_errors = 0
+    consecutive_errors = 0  # unexpected (generic) failures - bounded by max_consecutive_errors
+    connect_failures = 0  # connection-level failures - only grows the backoff
     max_consecutive_errors = 10
     use_sse = stream_mode in ("sse", "auto")
     use_adsbx = stream_mode == "adsbx"
     use_adsblol = stream_mode == "adsblol"
 
+    def switch_auto_transport():
+        """In auto mode, alternate SSE <-> TCP after any connection failure.
+
+        The caller always falls through to the backoff sleep afterwards:
+        switching and retrying immediately spins hot when both ports refuse.
+        """
+        nonlocal use_sse
+        if stream_mode == "auto":
+            use_sse = not use_sse
+            logger.info(f"Switching to {'SSE' if use_sse else 'TCP'} mode")
+
     while True:
+        attempt_started = time.monotonic()
         try:
-            if use_adsblol:
-                logger.info(
-                    f"Starting adsb.lol API stream (radius={adsblol_radius}nm, interval={adsblol_interval}s)..."
-                )
-                stream_adsblol(feeder_lat, feeder_lon, adsblol_interval, adsblol_radius)
-            elif use_adsbx:
-                logger.info(
-                    f"Starting ADSBexchange API stream (radius={adsbx_radius}nm, interval={adsbx_interval}s)..."
-                )
-                stream_adsbx(feeder_lat, feeder_lon, adsbx_interval, adsbx_radius)
-            elif use_sse:
-                logger.info(f"Attempting SSE connection to {sse_url}...")
-                stream_sse(sse_url, feeder_lat, feeder_lon, batch_ms)
-            else:
-                logger.info(f"Attempting TCP connection to {host}:{port}...")
-                stream_tcp(host, port, feeder_lat, feeder_lon, batch_ms)
+            try:
+                if use_adsblol:
+                    logger.info(
+                        f"Starting adsb.lol API stream (radius={adsblol_radius}nm, interval={adsblol_interval}s)..."
+                    )
+                    stream_adsblol(feeder_lat, feeder_lon, adsblol_interval, adsblol_radius)
+                elif use_adsbx:
+                    logger.info(
+                        f"Starting ADSBexchange API stream (radius={adsbx_radius}nm, interval={adsbx_interval}s)..."
+                    )
+                    stream_adsbx(feeder_lat, feeder_lon, adsbx_interval, adsbx_radius)
+                elif use_sse:
+                    logger.info(f"Attempting SSE connection to {sse_url}...")
+                    stream_sse(sse_url, feeder_lat, feeder_lon, batch_ms)
+                else:
+                    logger.info(f"Attempting TCP connection to {host}:{port}...")
+                    stream_tcp(host, port, feeder_lat, feeder_lon, batch_ms)
+            finally:
+                # The polling streams never return and SSE/TCP only return on a
+                # clean close, so "consecutive" would otherwise mean "lifetime":
+                # ten unrelated blips weeks apart would stop the stream. A run
+                # that stayed up long enough was healthy - start counting afresh.
+                if time.monotonic() - attempt_started >= STREAM_HEALTHY_SECONDS:
+                    consecutive_errors = 0
+                    connect_failures = 0
 
             consecutive_errors = 0
+            connect_failures = 0
 
         except requests.exceptions.ConnectionError:
             logger.warning(f"SSE connection failed: {sse_url}")
             cache.set(CACHE_KEY_STREAM_ACTIVE, False, timeout=60)
-
-            # In auto mode, try TCP fallback
-            if stream_mode == "auto" and use_sse:
-                logger.info("Falling back to TCP mode")
-                use_sse = False
-                continue
+            connect_failures += 1
+            switch_auto_transport()
 
         except TimeoutError:
             logger.warning("Aircraft stream connection timed out")
             cache.set(CACHE_KEY_STREAM_ACTIVE, False, timeout=60)
+            connect_failures += 1
+            switch_auto_transport()
 
         except ConnectionRefusedError:
             logger.warning("Aircraft stream connection refused")
             cache.set(CACHE_KEY_STREAM_ACTIVE, False, timeout=60)
-
-            # In auto mode, try other mode
-            if stream_mode == "auto":
-                use_sse = not use_sse
-                logger.info(f"Switching to {'SSE' if use_sse else 'TCP'} mode")
-                continue
+            connect_failures += 1
+            switch_auto_transport()
 
         except OSError as e:
             logger.warning(f"Aircraft stream connection error: {e}")
             cache.set(CACHE_KEY_STREAM_ACTIVE, False, timeout=60)
+            connect_failures += 1
+            switch_auto_transport()
 
         except ValueError as e:
             # ADSBX not enabled or API key missing
@@ -1784,10 +1961,14 @@ def stream_aircraft(self):
                 logger.error(f"Too many consecutive errors ({consecutive_errors}), stopping stream")
                 break
 
-        # Exponential backoff on reconnect
-        backoff = min(reconnect_delay * (2 ** min(consecutive_errors, 5)), 60)
+        # Exponential backoff on reconnect. The first connection failure waits
+        # the base delay; repeated ones (and generic errors) double it, capped.
+        backoff_steps = max(consecutive_errors, connect_failures - 1, 0)
+        backoff = min(reconnect_delay * (2 ** min(backoff_steps, 5)), 60)
         logger.info(f"Reconnecting to aircraft stream in {backoff}s...")
         time.sleep(backoff)
+        # The DB may have been restarted while we were disconnected.
+        _recycle_db_connections(force=True)
 
     cache.set(CACHE_KEY_STREAM_ACTIVE, False, timeout=300)
     logger.info("Aircraft stream task exited")

@@ -13,14 +13,15 @@ Provides CRUD endpoints for:
 import logging
 
 from django.contrib.auth.models import User
-from django.db import DatabaseError, transaction
+from django.db import transaction
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from skyspy.api.throttles import AuthRateThrottle
-from skyspy.auth.permissions import HasPermission, IsAdminUser, IsSuperAdmin
+from skyspy.auth.permissions import HasPermission, HasSystemManagePermission, IsSuperAdmin
 from skyspy.auth.serializers import (
     APIKeyCreateSerializer,
     APIKeySerializer,
@@ -31,6 +32,9 @@ from skyspy.auth.serializers import (
     UserCreateSerializer,
     UserRoleSerializer,
     UserUpdateSerializer,
+    can_grant_role,
+    outranks,
+    user_permissions,
 )
 from skyspy.models.auth import (
     DEFAULT_ROLES,
@@ -44,6 +48,11 @@ from skyspy.models.auth import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# Shared escalation guards live next to the serializers that also need them.
+_user_permissions = user_permissions
+_can_grant_role = can_grant_role
 
 # Methods that mutate — only these share the strict login (AuthRateThrottle,
 # 5/min) budget. Reads must NOT: the RBAC console fans out several GETs
@@ -78,6 +87,9 @@ class UserViewSet(viewsets.ModelViewSet):
             return [IsAuthenticated(), HasPermission.with_perms("users.edit")()]
         elif self.action in ["destroy"]:
             return [IsAuthenticated(), HasPermission.with_perms("users.delete")()]
+        elif self.action in ["assign_role", "remove_role"]:
+            # These mutate role assignments — gate on edit, not the read default.
+            return [IsAuthenticated(), HasPermission.with_perms("users.edit")()]
         return super().get_permissions()
 
     def get_serializer_class(self):
@@ -122,6 +134,11 @@ class UserViewSet(viewsets.ModelViewSet):
         """Handle PUT/PATCH updates to user."""
         partial = kwargs.pop("partial", False)
         instance = self.get_object()
+        # users.edit must not be an account-takeover path: a non-superuser may
+        # not change the password/email/active flag/roles of a superuser or of
+        # anyone holding permissions beyond their own.
+        if outranks(request.user, instance.user):
+            raise PermissionDenied("You cannot modify an account with more privileges than your own")
         serializer = self.get_serializer(instance, data=request.data, partial=partial)
         serializer.is_valid(raise_exception=True)
         self.perform_update(serializer)
@@ -140,6 +157,11 @@ class UserViewSet(viewsets.ModelViewSet):
         # Prevent deleting superusers unless you're also a superuser
         if instance.user.is_superuser and not request.user.is_superuser:
             return Response({"error": "Cannot delete superuser accounts"}, status=status.HTTP_403_FORBIDDEN)
+        if outranks(request.user, instance.user):
+            return Response(
+                {"error": "Cannot delete an account with more privileges than your own"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         # Delete the Django user (cascades to profile)
         instance.user.delete()
@@ -161,17 +183,15 @@ class UserViewSet(viewsets.ModelViewSet):
         except Role.DoesNotExist:
             return Response({"error": "Role not found"}, status=status.HTTP_404_NOT_FOUND)
 
-        # Check if admin user is trying to assign superadmin role
+        # Subset rule (same as UserRoleViewSet): never superadmin for a
+        # non-superuser, and never a role carrying permissions the caller lacks.
         if role.name == "superadmin" and not request.user.is_superuser:
-            try:
-                if not request.user.skyspy_profile.has_permission("users.create"):
-                    return Response({"error": "Cannot assign superadmin role"}, status=status.HTTP_403_FORBIDDEN)
-                # Even with users.create, non-superusers can't assign superadmin
-                superadmin_role = Role.objects.filter(name="superadmin").first()
-                if superadmin_role and role.id == superadmin_role.id:
-                    return Response({"error": "Cannot assign superadmin role"}, status=status.HTTP_403_FORBIDDEN)
-            except SkyspyUser.DoesNotExist:
-                return Response({"error": "Cannot assign superadmin role"}, status=status.HTTP_403_FORBIDDEN)
+            return Response({"error": "Cannot assign superadmin role"}, status=status.HTTP_403_FORBIDDEN)
+        if not can_grant_role(request.user, role):
+            return Response(
+                {"error": "You cannot assign a role with permissions you do not hold"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         with transaction.atomic():
             user_role, created = UserRole.objects.get_or_create(
@@ -208,6 +228,14 @@ class UserViewSet(viewsets.ModelViewSet):
         except Role.DoesNotExist:
             return Response({"error": "Role not found"}, status=status.HTTP_404_NOT_FOUND)
 
+        # Removing a role is as privileged as granting it: an admin must not be
+        # able to strip a superadmin's (or any out-of-reach) role.
+        if not can_grant_role(request.user, role):
+            return Response(
+                {"error": "You cannot remove a role with permissions you do not hold"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         filter_kwargs = {"user": profile.user, "role": role}
         deleted, _ = UserRole.objects.filter(**filter_kwargs).delete()
 
@@ -240,6 +268,23 @@ class RoleViewSet(viewsets.ModelViewSet):
             return [IsAuthenticated(), HasPermission.with_perms("roles.delete")()]
         return super().get_permissions()
 
+    def _guard_grantable_permissions(self, permissions):
+        """Reject a role write that grants permissions the caller doesn't hold.
+
+        Without this, anyone with ``roles.edit``/``roles.create`` could author a
+        role carrying ``users.delete`` / ``roles.create`` / etc. and assign it —
+        escalating past their own permission set. Superusers are unrestricted.
+        """
+        if permissions is None or self.request.user.is_superuser:
+            return
+        excess = [p for p in permissions if p not in _user_permissions(self.request.user)]
+        if excess:
+            raise PermissionDenied(f"Cannot grant permissions you do not hold: {', '.join(excess)}")
+
+    def perform_create(self, serializer):
+        self._guard_grantable_permissions(serializer.validated_data.get("permissions"))
+        serializer.save()
+
     def list(self, request, *args, **kwargs):
         """List all roles with count."""
         queryset = self.filter_queryset(self.get_queryset())
@@ -266,6 +311,7 @@ class RoleViewSet(viewsets.ModelViewSet):
 
         serializer = self.get_serializer(instance, data=data, partial=partial)
         serializer.is_valid(raise_exception=True)
+        self._guard_grantable_permissions(serializer.validated_data.get("permissions"))
         self.perform_update(serializer)
 
         return Response(serializer.data)
@@ -367,7 +413,21 @@ class UserRoleViewSet(viewsets.ModelViewSet):
         return Response({"assignments": serializer.data, "count": len(serializer.data)})
 
     def perform_create(self, serializer):
+        role = serializer.validated_data.get("role")
+        if role and not _can_grant_role(self.request.user, role):
+            raise PermissionDenied("You cannot assign a role with permissions you do not hold")
         serializer.save(assigned_by=self.request.user)
+
+    def perform_update(self, serializer):
+        role = serializer.validated_data.get("role") or serializer.instance.role
+        if role and not _can_grant_role(self.request.user, role):
+            raise PermissionDenied("You cannot assign a role with permissions you do not hold")
+        serializer.save(assigned_by=self.request.user)
+
+    def perform_destroy(self, instance):
+        if not _can_grant_role(self.request.user, instance.role):
+            raise PermissionDenied("You cannot remove a role with permissions you do not hold")
+        instance.delete()
 
 
 class APIKeyViewSet(viewsets.ModelViewSet):
@@ -399,6 +459,39 @@ class APIKeyViewSet(viewsets.ModelViewSet):
             return APIKeyCreateSerializer
         return APIKeySerializer
 
+    def _require_key_owner(self, api_key):
+        """Only the key's owner or a superuser may change/rotate/revoke it.
+
+        A key authenticates AS its owner, so letting any ``users.view`` holder
+        regenerate or re-scope someone else's key hands them that account
+        (including a superuser's). Listing stays open to ``users.view``.
+        """
+        user = self.request.user
+        if api_key.user_id != user.id and not user.is_superuser:
+            raise PermissionDenied("Only the key owner or a superuser can modify this API key")
+
+    def _require_key_revoker(self, api_key):
+        """Revoking is weaker than rotating: it yields no credential.
+
+        The owner and superusers may always revoke. A user manager
+        (``users.edit``) may revoke the key of an account that does not outrank
+        them, so an admin can cut off a compromised operator key but cannot
+        disable a superuser's.
+        """
+        user = self.request.user
+        if api_key.user_id == user.id or user.is_superuser:
+            return
+        try:
+            can_manage = user.skyspy_profile.has_permission("users.edit")
+        except (SkyspyUser.DoesNotExist, AttributeError):
+            can_manage = False
+        if not can_manage or outranks(user, api_key.user):
+            raise PermissionDenied("You cannot revoke this API key")
+
+    def perform_update(self, serializer):
+        self._require_key_owner(serializer.instance)
+        serializer.save()
+
     def list(self, request, *args, **kwargs):
         """List all API keys."""
         queryset = self.filter_queryset(self.get_queryset())
@@ -420,8 +513,9 @@ class APIKeyViewSet(viewsets.ModelViewSet):
     def destroy(self, request, *args, **kwargs):
         """Delete/revoke an API key - marks as inactive instead of deleting."""
         instance = self.get_object()
+        self._require_key_revoker(instance)
         instance.is_active = False
-        instance.save()
+        instance.save(update_fields=["is_active"])
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=True, methods=["post"])
@@ -429,13 +523,7 @@ class APIKeyViewSet(viewsets.ModelViewSet):
         """Regenerate an API key."""
         api_key = self.get_object()
 
-        # Check ownership
-        if (
-            api_key.user != request.user
-            and not request.user.is_superuser
-            and not self._has_admin_permission(request.user)
-        ):
-            return Response({"error": "Cannot regenerate another user's API key"}, status=status.HTTP_403_FORBIDDEN)
+        self._require_key_owner(api_key)
 
         # Generate new key
         key, key_hash, key_prefix = APIKey.generate_key()
@@ -451,12 +539,6 @@ class APIKeyViewSet(viewsets.ModelViewSet):
             }
         )
 
-    def _has_admin_permission(self, user):
-        try:
-            return user.skyspy_profile.has_permission("users.view")
-        except (SkyspyUser.DoesNotExist, AttributeError, TypeError, DatabaseError):
-            return False
-
 
 class FeatureAccessViewSet(viewsets.ModelViewSet):
     """
@@ -467,7 +549,10 @@ class FeatureAccessViewSet(viewsets.ModelViewSet):
 
     queryset = FeatureAccess.objects.all()
     serializer_class = FeatureAccessSerializer
-    permission_classes = [IsAuthenticated, IsAdminUser]
+    # Feature-access config gates public/private visibility of EVERY feature, so
+    # require system.manage (admin/superadmin) — not the looser IsAdminUser, which
+    # also let a roles.view-only user rewrite it.
+    permission_classes = [IsAuthenticated, HasSystemManagePermission]
     lookup_field = "feature"
 
     def list(self, request, *args, **kwargs):

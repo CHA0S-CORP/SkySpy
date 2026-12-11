@@ -290,7 +290,18 @@ describe('useAlertNotifications', () => {
       expect(mockAudio.play).not.toHaveBeenCalled();
     });
 
+    it('should not show a browser notification when the push setting is off', () => {
+      const { result } = renderHook(() => useAlertNotifications({ toast: mockToast }));
+
+      act(() => {
+        result.current.handleAlertTriggered({ id: 124, rule_name: 'Test Rule' });
+      });
+
+      expect(mockNotification).not.toHaveBeenCalled();
+    });
+
     it('should show browser notification when permission granted', () => {
+      mockLocalStorage['skyspy-alert-channels'] = JSON.stringify({ sound: true, browser: true });
       const { result } = renderHook(() => useAlertNotifications({ toast: mockToast }));
 
       act(() => {

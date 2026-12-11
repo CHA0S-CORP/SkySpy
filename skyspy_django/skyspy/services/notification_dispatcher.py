@@ -14,7 +14,7 @@ from django.contrib.auth.models import User
 from django.db import DatabaseError
 
 from skyspy.services.notification_router import RoutedNotification, notification_router
-from skyspy.services.rich_formatters import rich_formatter
+from skyspy.services.rich_formatters import normalize_event_family, rich_formatter
 from skyspy.services.template_engine import template_engine
 
 logger = logging.getLogger(__name__)
@@ -119,6 +119,10 @@ class NotificationDispatcher:
 
         # Build template context
         context = template_engine.build_context_from_safety_event(event_data)
+        # The event message ("EMERGENCY: UAL123 squawking 7700") is the one
+        # thing a safety push must carry - make sure it is always reachable.
+        if isinstance(context, dict) and not context.get("message"):
+            context["message"] = event_data.get("message", "") or ""
 
         # Route to channels (safety events go to global channels)
         channels = notification_router.get_channels_for_priority(
@@ -137,6 +141,7 @@ class NotificationDispatcher:
                 context=context,
                 event_type=event_type,
                 priority=severity,
+                safety_event=True,
             )
             payloads.append(payload)
 
@@ -148,29 +153,74 @@ class NotificationDispatcher:
 
         return payloads
 
+    @staticmethod
+    def _get_safety_template(event_type: str, priority: str):
+        """Template for a safety event, or None to use the built-in default.
+
+        safety.py emits concrete types (squawk_emergency, tcas_ra,
+        proximity_conflict, ...) while templates are keyed by family
+        (emergency / tcas / proximity / safety), so look up by family, then by
+        the generic "safety" bucket. get_template_for() falls back to
+        priority-only and is_default templates, which are ALERT-rule templates
+        ("... triggered rule: {rule_name}") - those are rejected here so an
+        emergency push is never rendered through an alert template.
+        """
+        from skyspy.models.notifications import NotificationTemplate
+
+        family = normalize_event_family(event_type)
+        candidates = [et for et in dict.fromkeys((family, "safety")) if et and et != "alert"]
+        for candidate in candidates:
+            template = NotificationTemplate.get_template_for(candidate, priority)
+            if template is not None and getattr(template, "event_type", None) == candidate:
+                return template
+        return None
+
     def _prepare_payload(
         self,
         channel: RoutedNotification,
         context: dict[str, Any],
         event_type: str,
         priority: str,
+        safety_event: bool = False,
     ) -> NotificationPayload:
         """
         Prepare a notification payload for a specific channel.
+
+        safety_event=True selects safety templates by event family and
+        guarantees the rendered body carries the event message.
         """
         from skyspy.models.notifications import NotificationTemplate
 
         # Get template
-        template = NotificationTemplate.get_template_for(event_type, priority)
+        if safety_event:
+            template = self._get_safety_template(event_type, priority)
+        else:
+            template = NotificationTemplate.get_template_for(event_type, priority)
+
+        message = context.get("message") or context.get("event_message") or ""
 
         # Render title and body
         if template:
             title = template_engine.render(template.title_template, context)
             body = template_engine.render(template.body_template, context)
+        elif safety_event:
+            label = str(event_type or "safety").replace("_", " ").title()
+            title = f"SkysPy Safety: {label}"
+            body = message or f"Safety event: {label}"
         else:
             # Default templates
             title = f"SkysPy Alert: {context.get('rule_name', 'Notification')}"
             body = context.get("message", "A notification was triggered.")
+
+        if safety_event:
+            # Whatever template matched, a 7500/7600/7700/TCAS push must say
+            # what happened: lead with the event message if the body lacks it.
+            if not title:
+                title = f"SkysPy Safety: {str(event_type or 'safety').replace('_', ' ').title()}"
+            if message and isinstance(body, str) and message not in body:
+                body = f"{message}\n{body}" if body else message
+            elif not body:
+                body = message
 
         # Prepare rich payload if channel supports it
         rich_payload = None

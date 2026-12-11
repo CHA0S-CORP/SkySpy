@@ -1800,3 +1800,259 @@ class SafetyMonitorEdgeCaseTests(TestCase):
             # But some might have altitude diff > 500
             proximity_events = [e for e in events if e["event_type"] == "proximity_conflict"]
             self.assertGreater(len(proximity_events), 0)
+
+
+_DISPATCH = "skyspy.services.notification_dispatcher.notification_dispatcher.dispatch_safety_event"
+
+
+@override_settings(
+    SAFETY_MONITORING_ENABLED=True,
+    SAFETY_VS_CHANGE_THRESHOLD=2000,
+    SAFETY_VS_EXTREME_THRESHOLD=6000,
+    SAFETY_PROXIMITY_NM=0.5,
+    SAFETY_ALTITUDE_DIFF_FT=500,
+    SAFETY_CLOSURE_RATE_KT=200,
+    SAFETY_TCAS_VS_THRESHOLD=1500,
+)
+class SafetyMonitorRegressionTests(TestCase):
+    """Regression tests for the safety-pipeline audit fixes."""
+
+    def setUp(self):
+        self.monitor = SafetyMonitor()
+        self.monitor._aircraft_state = {}
+        self.monitor._event_cooldown = {}
+
+    def tearDown(self):
+        SafetyEvent.objects.all().delete()
+
+    # -- squawk rehydration ---------------------------------------------------
+
+    @patch(_DISPATCH)
+    @patch("skyspy.socketio.utils.sync_emit")
+    def test_rehydrated_squawk_event_is_not_resolved_and_reraised(self, mock_sync_emit, mock_dispatch):
+        """A worker restart mid-emergency must not duplicate the 7700 event/push."""
+        mock_sync_emit.return_value = True
+        SafetyEvent.objects.create(
+            event_type="squawk_emergency",
+            severity="critical",
+            icao_hex="ABC123",
+            callsign="UAL456",
+            message="EMERGENCY: UAL456 squawking 7700",
+            details={"squawk": "7700", "squawk_type": "emergency"},
+        )
+
+        # Fresh monitor == restarted worker: first cycle rehydrates from the DB.
+        events = self.monitor.update_aircraft(
+            [{"hex": "ABC123", "flight": "UAL456", "squawk": "7700", "lat": 47.0, "lon": -122.0, "alt": 35000}]
+        )
+
+        self.assertEqual(self.monitor._active_events["squawk_emergency:ABC123"].get("squawk"), "7700")
+        self.assertEqual(len([e for e in events if e["event_type"] == "squawk_emergency"]), 1)
+        # No second row, no second push, no spurious "resolved" broadcast.
+        self.assertEqual(SafetyEvent.objects.filter(event_type="squawk_emergency").count(), 1)
+        mock_dispatch.assert_not_called()
+        emitted = [call.args[0] for call in mock_sync_emit.call_args_list if call.args]
+        self.assertNotIn("safety:event_resolved", emitted)
+
+    @patch(_DISPATCH)
+    @patch("skyspy.socketio.utils.sync_emit")
+    def test_rehydrated_squawk_event_still_resolves_when_code_cleared(self, mock_sync_emit, mock_dispatch):
+        """Rehydration must not pin the event: back on 1200 still resolves it."""
+        mock_sync_emit.return_value = True
+        SafetyEvent.objects.create(
+            event_type="squawk_emergency",
+            severity="critical",
+            icao_hex="ABC123",
+            details={"squawk": "7700"},
+        )
+
+        self.monitor.update_aircraft([{"hex": "ABC123", "squawk": "1200", "lat": 47.0, "lon": -122.0, "alt": 35000}])
+
+        self.assertNotIn("squawk_emergency:ABC123", self.monitor._active_events)
+
+    # -- expiry vs cooldown flapping -----------------------------------------
+
+    _PAIR = [
+        {"hex": "FLAP01", "flight": "FLP1", "lat": 47.0, "lon": -122.0, "alt": 10000},
+        {"hex": "FLAP02", "flight": "FLP2", "lat": 47.0, "lon": -121.998, "alt": 10100},
+    ]
+
+    @patch(_DISPATCH)
+    @patch("skyspy.socketio.utils.sync_emit")
+    def test_sustained_conflict_does_not_expire_inside_cooldown(self, mock_sync_emit, mock_dispatch):
+        """A still-detected conflict must stay active through the trigger cooldown.
+
+        TRANSIENT_EVENT_EXPIRY (45s) < EVENT_COOLDOWN (60s): the cooldown used
+        to block re-emission, last_seen was never refreshed, and an ongoing
+        conflict "resolved" at 45s then came back as a NEW event (new row +
+        push) at 60s.
+        """
+        mock_sync_emit.return_value = True
+        import time
+
+        m = self.monitor
+        events = m.update_aircraft([dict(a) for a in self._PAIR])
+        self.assertEqual(len([e for e in events if e["event_type"] == "proximity_conflict"]), 1)
+        event_id = "proximity_conflict:FLAP01:FLAP02"
+        self.assertIn(event_id, m._active_events)
+
+        # 50s later: past the transient expiry, still inside the 60s cooldown.
+        aged = time.time() - (m.TRANSIENT_EVENT_EXPIRY + 5)
+        m._active_events[event_id]["last_seen"] = aged
+        m._event_cooldown = dict.fromkeys(m._event_cooldown, aged)
+        m._last_cleanup = time.time()  # cleanup already ran this window
+
+        # Conflict is still there: the detection must refresh the event...
+        m.update_aircraft([dict(a) for a in self._PAIR])
+        self.assertGreater(m._active_events[event_id]["last_seen"], aged + m.TRANSIENT_EVENT_EXPIRY)
+
+        # ...so the next cleanup keeps it instead of resolving it.
+        m._last_cleanup = 0.0
+        m._cleanup_old_state()
+        self.assertIn(event_id, m._active_events)
+        self.assertEqual(SafetyEvent.objects.filter(event_type="proximity_conflict").count(), 1)
+        self.assertEqual(mock_dispatch.call_count, 1)
+
+    @patch(_DISPATCH)
+    @patch("skyspy.socketio.utils.sync_emit")
+    def test_passed_conflict_still_expires(self, mock_sync_emit, mock_dispatch):
+        """The keep-alive only applies while detected: a passed conflict still clears."""
+        mock_sync_emit.return_value = True
+        import time
+
+        m = self.monitor
+        m.update_aircraft([dict(a) for a in self._PAIR])
+        event_id = "proximity_conflict:FLAP01:FLAP02"
+        m._active_events[event_id]["last_seen"] = time.time() - (m.TRANSIENT_EVENT_EXPIRY + 5)
+
+        # Pair has separated (far apart): no detection, no refresh.
+        m._last_cleanup = 0.0
+        m.update_aircraft(
+            [
+                {"hex": "FLAP01", "lat": 47.0, "lon": -122.0, "alt": 10000},
+                {"hex": "FLAP02", "lat": 48.0, "lon": -121.0, "alt": 20000},
+            ]
+        )
+        self.assertNotIn(event_id, m._active_events)
+
+    # -- escalation push -------------------------------------------------------
+
+    @patch(_DISPATCH)
+    @patch("skyspy.socketio.utils.sync_emit")
+    def test_escalation_to_critical_sends_a_second_push(self, mock_sync_emit, mock_dispatch):
+        """warning -> critical inside the cooldown must page again, without a new row."""
+        mock_sync_emit.return_value = True
+
+        self.monitor.update_aircraft(
+            [
+                {"hex": "ESC01", "flight": "ESC1", "lat": 47.0, "lon": -122.0, "alt": 10000},
+                {"hex": "ESC02", "flight": "ESC2", "lat": 47.0, "lon": -121.99, "alt": 10300},
+            ]
+        )
+        self.assertEqual(mock_dispatch.call_count, 1)
+        self.assertEqual(mock_dispatch.call_args[0][0]["severity"], "warning")
+
+        self.monitor.update_aircraft(
+            [
+                {"hex": "ESC01", "flight": "ESC1", "lat": 47.0, "lon": -122.0, "alt": 10000},
+                {"hex": "ESC02", "flight": "ESC2", "lat": 47.0, "lon": -121.998, "alt": 10100},
+            ]
+        )
+        self.assertEqual(mock_dispatch.call_count, 2)
+        self.assertEqual(mock_dispatch.call_args[0][0]["severity"], "critical")
+        self.assertEqual(SafetyEvent.objects.filter(event_type="proximity_conflict").count(), 1)
+
+    @patch(_DISPATCH)
+    @patch("skyspy.socketio.utils.sync_emit")
+    def test_unchanged_squawk_does_not_repush(self, mock_sync_emit, mock_dispatch):
+        """A persistent squawk re-detected every cycle must push exactly once."""
+        mock_sync_emit.return_value = True
+        aircraft = {"hex": "SQK001", "flight": "SQK1", "squawk": "7700", "lat": 47.0, "lon": -122.0, "alt": 30000}
+
+        for _ in range(3):
+            self.monitor.update_aircraft([dict(aircraft)])
+
+        self.assertEqual(mock_dispatch.call_count, 1)
+
+    # -- float vertical rate ---------------------------------------------------
+
+    @patch(_DISPATCH)
+    @patch("skyspy.socketio.utils.sync_emit")
+    def test_tcas_ra_with_float_vertical_rate(self, mock_sync_emit, mock_dispatch):
+        """Float baro/geom rates must not raise in the message format (was :+d)."""
+        mock_sync_emit.return_value = True
+        import time
+
+        aircraft = {"hex": "FLT001", "flight": "FLT1", "baro_rate": 2500.0, "alt": 20000}
+        self.monitor.update_aircraft([aircraft])
+        now = time.time()
+        self.monitor._aircraft_state["FLT001"]["vs_history"] = [(now - 6, 2500.0), (now - 5, 2400.5)]
+
+        events = self.monitor.update_aircraft([{**aircraft, "baro_rate": -2000.5}])
+
+        tcas = [e for e in events if e["event_type"] == "tcas_ra"]
+        self.assertEqual(len(tcas), 1)
+        self.assertIn("+2400", tcas[0]["message"])
+        self.assertIn("-2000", tcas[0]["message"])
+
+    @patch(_DISPATCH)
+    @patch("skyspy.socketio.utils.sync_emit")
+    def test_vs_reversal_with_float_vertical_rate(self, mock_sync_emit, mock_dispatch):
+        """The sub-TCAS reversal message formats float rates too."""
+        mock_sync_emit.return_value = True
+        import time
+
+        reverser = {"hex": "FLT002", "flight": "FLT2", "baro_rate": 3000.0, "alt": 20000, "lat": 47.0, "lon": -122.0}
+        neighbor = {"hex": "FLT003", "flight": "FLT3", "baro_rate": 0, "alt": 20500, "lat": 47.02, "lon": -122.0}
+        self.monitor.update_aircraft([reverser, neighbor])
+        now = time.time()
+        self.monitor._aircraft_state["FLT002"]["vs_history"] = [(now - 6, 3000.0), (now - 5, 3000.0)]
+
+        # |current| < tcas threshold -> not a TCAS RA; change of 4200 -> "warning" reversal
+        events = self.monitor.update_aircraft([{**reverser, "baro_rate": -1200.0}, neighbor])
+
+        reversals = [e for e in events if e["event_type"] == "vs_reversal"]
+        self.assertEqual(len(reversals), 1)
+        self.assertIn("+3000", reversals[0]["message"])
+
+    # -- always-alert floor vs scaled proximity gate ---------------------------
+
+    @patch(_DISPATCH)
+    @patch("skyspy.socketio.utils.sync_emit")
+    def test_always_alert_floor_stays_below_scaled_gate(self, mock_sync_emit, mock_dispatch):
+        """A small proximity_nm x 0.4 class scale must not kill the divergence gate.
+
+        proximity_nm=0.3 with two light-GA aircraft -> gate 0.12nm, below the
+        0.15nm always-alert radius: every pair inside the gate used to alert
+        even when separating.
+        """
+        mock_sync_emit.return_value = True
+        self.monitor.proximity_nm = 0.3
+
+        # ~0.11nm apart on the same latitude, co-altitude, flying directly APART.
+        events = self.monitor.update_aircraft(
+            [
+                {"hex": "GA0001", "category": "A1", "lat": 47.0, "lon": -122.0, "alt": 3000, "gs": 100, "track": 270},
+                {"hex": "GA0002", "category": "A1", "lat": 47.0, "lon": -121.9973, "alt": 3000, "gs": 100, "track": 90},
+            ]
+        )
+
+        self.assertEqual([e for e in events if e["event_type"] == "proximity_conflict"], [])
+
+    @patch(_DISPATCH)
+    @patch("skyspy.socketio.utils.sync_emit")
+    def test_near_miss_inside_floor_still_alerts_when_separating(self, mock_sync_emit, mock_dispatch):
+        """The floor itself is intact at defaults: <0.15nm co-altitude always alerts."""
+        mock_sync_emit.return_value = True
+
+        # ~0.08nm apart, co-altitude, diverging, default 0.5nm gate (unknown class).
+        events = self.monitor.update_aircraft(
+            [
+                {"hex": "NM0001", "lat": 47.0, "lon": -122.0, "alt": 9000, "gs": 200, "track": 270},
+                {"hex": "NM0002", "lat": 47.0, "lon": -121.998, "alt": 9000, "gs": 200, "track": 90},
+            ]
+        )
+
+        prox = [e for e in events if e["event_type"] == "proximity_conflict"]
+        self.assertEqual(len(prox), 1)
+        self.assertEqual(prox[0]["severity"], "critical")

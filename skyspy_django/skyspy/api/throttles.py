@@ -21,9 +21,8 @@ class AuthRateThrottle(UserRateThrottle):
         """Return rate limit, disabled in test mode."""
         # Check if throttling is disabled via settings
         throttle_rates = getattr(settings, "REST_FRAMEWORK", {}).get("DEFAULT_THROTTLE_RATES", {})
-        if throttle_rates.get(self.scope) is None:
-            return None
-        return "5/minute"
+        # None (test settings) disables; otherwise honor API_THROTTLE_AUTH.
+        return throttle_rates.get(self.scope)
 
     def allow_request(self, request, view):
         """Allow request if throttling is disabled."""
@@ -45,9 +44,8 @@ class UploadRateThrottle(UserRateThrottle):
         """Return rate limit, disabled in test mode."""
         # Check if throttling is disabled via settings
         throttle_rates = getattr(settings, "REST_FRAMEWORK", {}).get("DEFAULT_THROTTLE_RATES", {})
-        if throttle_rates.get(self.scope) is None:
-            return None
-        return "10/minute"
+        # None (test settings) disables; otherwise honor API_THROTTLE_UPLOAD.
+        return throttle_rates.get(self.scope)
 
     def allow_request(self, request, view):
         """Allow request if throttling is disabled."""
@@ -112,3 +110,19 @@ class AlertWriteRateThrottle(_ConfiguredScopeThrottle):
 
     scope = "alert_write"
     default_rate = "60/minute"
+
+
+class LLMRateThrottle(_ConfiguredScopeThrottle):
+    """Per user-or-IP limit for LLM-backed endpoints (assistant ask/suggest/stream,
+    NOTAM AI summary/brief). Each call is a model round-trip (cost + GPU time)."""
+
+    scope = "llm"
+    default_rate = "20/minute"
+
+
+class MobilePositionRateThrottle(_ConfiguredScopeThrottle):
+    """Position polling from mobile/Cannonball clients (~1 Hz). Its own bucket so
+    polling doesn't share (and instantly exhaust) the 5/min login ``auth`` scope."""
+
+    scope = "mobile_position"
+    default_rate = "120/minute"

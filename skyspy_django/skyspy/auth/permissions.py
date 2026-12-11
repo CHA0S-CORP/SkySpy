@@ -26,6 +26,37 @@ def _scope_covers_permission(scopes, permission):
     return f"{feature}.manage_all" in scopes
 
 
+def _scoped_key_denied(request, *required, require_all=True):
+    """True when the request uses a SCOPED API key that doesn't cover ``required``.
+
+    Empty/absent scopes mean "all of the owning user's permissions" and never
+    deny here. Used by the role-style gates (system.manage, superadmin, admin,
+    RequireAuthenticated) so a key scoped to e.g. ``aircraft.view`` can't reach
+    admin/system endpoints just because its owner is an admin.
+    """
+    scopes = getattr(request, "api_key_scopes", None)
+    if not scopes:
+        return False
+    if not required:
+        return True  # scoped key on an endpoint with no declared scope: default-deny
+    check = all if require_all else any
+    return not check(_scope_covers_permission(scopes, p) for p in required)
+
+
+def _view_allows_anonymous_write(view) -> bool:
+    """Whether a view deliberately accepts anonymous writes in public mode.
+
+    Opt-in per view: ``allow_anonymous_write = True`` (whole view) or
+    ``anonymous_write_actions = {...}`` (named ViewSet actions). Everything else
+    requires an authenticated caller for non-SAFE methods even when
+    ``AUTH_MODE=public`` — a public dashboard is public *read*.
+    """
+    if getattr(view, "allow_anonymous_write", False):
+        return True
+    actions = getattr(view, "anonymous_write_actions", None)
+    return bool(actions) and getattr(view, "action", None) in actions
+
+
 class IsAuthenticatedOrPublic(permissions.BasePermission):
     """
     Allow access if user is authenticated OR system is in public mode.
@@ -66,8 +97,53 @@ class RequireAuthenticated(permissions.BasePermission):
     def has_permission(self, request, view):
         if _dev_bypass():
             return True
+        # Scoped API keys must carry the scope the view declares
+        # (``required_api_key_scope``); a scoped key on a view that declares none
+        # is denied rather than silently treated as unscoped.
+        scope = getattr(view, "required_api_key_scope", None)
+        if _scoped_key_denied(request, *([scope] if scope else [])):
+            return False
         user = request.user
         return bool(user and user.is_authenticated)
+
+
+class RequirePermissions(permissions.BasePermission):
+    """Authenticated ALWAYS (even AUTH_MODE=public) + RBAC outside public mode.
+
+    For mutating/expensive actions that used to be gated with a bare
+    ``IsAuthenticated``/``RequireAuthenticated`` — which let any logged-in
+    viewer through in hybrid/private mode, skipping the role check that
+    FeatureBasedPermission would have applied. Public mode has no RBAC, so there
+    only authentication is required (unchanged behavior). Scoped API keys must
+    carry every required permission.
+
+    Usage: ``RequirePermissions.with_perms("safety.manage")()``
+    """
+
+    required_permissions: list = []
+    dev_bypass = True
+
+    def has_permission(self, request, view):
+        if self.dev_bypass and _dev_bypass():
+            return True
+        if _scoped_key_denied(request, *self.required_permissions):
+            return False
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        if user.is_superuser or getattr(settings, "AUTH_MODE", "hybrid") == "public":
+            return True
+        try:
+            return user.skyspy_profile.has_all_permissions(self.required_permissions)
+        except AttributeError:
+            return False
+        except DatabaseError as e:
+            logger.warning(f"Error checking permissions: {e}")
+            return False
+
+    @classmethod
+    def with_perms(cls, *perms, dev_bypass=True):
+        return type("RequirePermissions", (cls,), {"required_permissions": list(perms), "dev_bypass": dev_bypass})
 
 
 class FeatureBasedPermission(permissions.BasePermission):
@@ -185,9 +261,26 @@ class FeatureBasedPermission(permissions.BasePermission):
 
         auth_mode = getattr(settings, "AUTH_MODE", "hybrid")
 
-        # Public mode bypasses all permission checks - allows anonymous access
+        # Public mode: reads are open to everyone. Writes are NOT — an anonymous
+        # visitor may only mutate through a view that deliberately opts in
+        # (allow_anonymous_write / anonymous_write_actions). POST-as-read views
+        # (assistant Q&A) count as reads. DEV_MODE relaxes this for local dev.
         if auth_mode == "public":
-            return True
+            if _dev_bypass():
+                return True
+            is_write = (
+                request.method not in permissions.SAFE_METHODS
+                and view.__class__.__name__ not in self.READ_ONLY_POST_VIEWS
+            )
+            if not is_write:
+                return True
+            # Method the view doesn't serve at all: let dispatch answer 405.
+            method = request.method.lower()
+            if method not in getattr(view, "http_method_names", ()) or not hasattr(view, method):
+                return True
+            if request.user and request.user.is_authenticated:
+                return True
+            return _view_allows_anonymous_write(view)
 
         # Get feature name for this view
         feature = self._get_feature(view)
@@ -243,7 +336,35 @@ class FeatureBasedPermission(permissions.BasePermission):
         if request.method not in permissions.SAFE_METHODS:
             return self._check_ownership(request, view, obj)
 
-        return True
+        # Reads: defense-in-depth ownership check. Queryset scoping is the primary
+        # guard, but this stops an owned object from leaking via a direct detail
+        # lookup on any viewset that forgets to scope get_queryset().
+        return self._check_read_access(request, view, obj)
+
+    def _check_read_access(self, request, view, obj):
+        """Object-level read gate: owner, shared/global, or manage_all only."""
+        # System/global objects (no owner concept, or explicitly owner-less) are
+        # readable — many FEATURE_MAP viewsets serve station-wide data.
+        if not hasattr(obj, "owner"):
+            return True
+        owner = getattr(obj, "owner", None)
+        if owner is None:
+            return True
+
+        user = request.user
+        if not (user and user.is_authenticated):
+            return False
+        if user.is_superuser or owner == user:
+            return True
+
+        # Shared/public objects stay readable.
+        if getattr(obj, "is_shared", False) or getattr(obj, "is_global", False):
+            return True
+        if getattr(obj, "visibility", None) in ("public", "shared"):
+            return True
+
+        feature = self._get_feature(view)
+        return bool(feature and self._has_permission(user, f"{feature}.manage_all"))
 
     def _get_feature(self, view):
         """Get feature name from view."""
@@ -516,6 +637,10 @@ class IsAdminUser(permissions.BasePermission):
     """
 
     def has_permission(self, request, view):
+        admin_perms = ["system.manage", "users.view", "roles.view"]
+        if _scoped_key_denied(request, *admin_perms, require_all=False):
+            return False
+
         user = request.user
         if not user or not user.is_authenticated:
             return False
@@ -526,7 +651,6 @@ class IsAdminUser(permissions.BasePermission):
         try:
             profile = user.skyspy_profile
             # Check for admin-level permissions
-            admin_perms = ["system.manage", "users.view", "roles.view"]
             return profile.has_any_permission(admin_perms)
         except AttributeError:
             return False
@@ -540,7 +664,12 @@ class IsSuperAdmin(permissions.BasePermission):
     Permission class that requires superadmin role or Django superuser.
     """
 
+    SUPERADMIN_PERMS = ["users.create", "users.delete", "roles.create", "roles.delete"]
+
     def has_permission(self, request, view):
+        if _scoped_key_denied(request, *self.SUPERADMIN_PERMS):
+            return False
+
         user = request.user
         if not user or not user.is_authenticated:
             return False
@@ -551,7 +680,7 @@ class IsSuperAdmin(permissions.BasePermission):
         try:
             profile = user.skyspy_profile
             # Check for full user/role management permissions
-            return profile.has_all_permissions(["users.create", "users.delete", "roles.create", "roles.delete"])
+            return profile.has_all_permissions(self.SUPERADMIN_PERMS)
         except AttributeError:
             return False
         except DatabaseError as e:
@@ -607,6 +736,11 @@ class HasSystemManagePermission(permissions.BasePermission):
     """
 
     def has_permission(self, request, view):
+        # A scoped API key must explicitly carry system.manage, even when its
+        # owner is an admin/superuser.
+        if _scoped_key_denied(request, "system.manage"):
+            return False
+
         user = request.user
         if not user or not user.is_authenticated:
             return False
@@ -707,7 +841,7 @@ class CanAccessAlert(permissions.BasePermission):
                     "DELETE": "alerts.delete",
                 }.get(request.method)
             )
-            if required and required not in api_key_scopes:
+            if required and not _scope_covers_permission(api_key_scopes, required):
                 return False
 
         auth_mode = getattr(settings, "AUTH_MODE", "hybrid")

@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
+import { authFetch } from '../../../../lib/tokenRefresh';
 import { withAuth } from '../../../../lib/authHeader';
 
 async function getJson(url) {
@@ -9,7 +10,7 @@ async function getJson(url) {
     // poison every detail fetch and blank out the page.
     // withAuth(): /lookup/* require auth (no public bypass), so omitting the JWT
     // 401s a signed-in user in hybrid mode.
-    const res = await fetch(url, { cache: 'no-store', headers: withAuth() });
+    const res = await authFetch(url, { cache: 'no-store', headers: withAuth() });
     if (!res.ok) return null;
     const ct = res.headers.get('content-type');
     if (!ct || !ct.includes('application/json')) return null;

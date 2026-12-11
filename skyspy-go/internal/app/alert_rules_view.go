@@ -3,6 +3,7 @@ package app
 
 import (
 	"github.com/skyspy/skyspy-go/internal/alerts"
+	"github.com/skyspy/skyspy-go/internal/config"
 )
 
 // Key constants for alert rules view
@@ -37,6 +38,7 @@ func (m *Model) handleAlertRulesKey(key string) {
 			} else {
 				m.notify("Rule disabled: " + rule.Name)
 			}
+			m.saveAlertSettings()
 		}
 	case "a", "A":
 		if m.alertState != nil {
@@ -46,6 +48,7 @@ func (m *Model) handleAlertRulesKey(key string) {
 			} else {
 				m.notify("Alerts: OFF")
 			}
+			m.saveAlertSettings()
 		}
 	}
 }
@@ -99,4 +102,14 @@ func (m *Model) GetAlertStats() alerts.AlertStats {
 func (m *Model) openAlertRulesView() {
 	m.viewMode = ViewAlertRules
 	m.alertRuleCursor = 0
+}
+
+// saveAlertSettings writes the alert master switch and rule states back to
+// the config so toggles made in this view survive a restart.
+func (m *Model) saveAlertSettings() {
+	if m.alertState == nil || m.config == nil {
+		return
+	}
+	m.alertState.SaveToConfig(m.config)
+	_ = config.Save(m.config)
 }

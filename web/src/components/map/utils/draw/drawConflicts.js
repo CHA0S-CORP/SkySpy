@@ -98,8 +98,9 @@ export function drawConflictCPALines(ctx, geo, data) {
     const midY = (pos1.y + pos2.y) / 2;
 
     // Calculate relative altitude
-    const alt1 = ac1.alt || 0;
-    const alt2 = ac2.alt || 0;
+    // alt may be the string "ground" — treat non-numeric as 0 ft
+    const alt1 = typeof ac1.alt === 'number' ? ac1.alt : 0;
+    const alt2 = typeof ac2.alt === 'number' ? ac2.alt : 0;
     const altDiff = Math.abs(alt1 - alt2);
     const isCriticalAlt = altDiff < 1000;
 

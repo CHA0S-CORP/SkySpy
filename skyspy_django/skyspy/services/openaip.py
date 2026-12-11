@@ -220,6 +220,51 @@ def _make_request(endpoint: str, params: dict | None = None, timeout: int = 15) 
         return None
 
 
+# Page size and page cap for list endpoints. A dense area (LA basin, London)
+# has more than one page of airspaces/airports inside the 50 km search circle;
+# the single limit=200 request silently dropped everything past the first page.
+_PAGE_LIMIT = 200
+_MAX_PAGES = 10
+
+
+def _fetch_all_items(endpoint: str, params: dict) -> tuple[list[dict], bool] | None:
+    """Fetch every page of an OpenAIP list endpoint.
+
+    Returns ``None`` when the first request fails, else ``(items, complete)``.
+    Further pages are requested only while the response itself reports more
+    (``totalPages`` / ``nextPage``), so a response without paging metadata
+    behaves exactly like the old single request. ``complete`` is False when a
+    later page failed or the page cap was hit — callers return the partial list
+    but must not cache it.
+    """
+    first = _make_request(endpoint, params)
+    if not first:
+        return None
+    items = list(first.get("items") or [])
+    try:
+        total_pages = int(first.get("totalPages") or 1)
+        page = int(first.get("page") or 1)
+    except (TypeError, ValueError):
+        return items, True
+
+    complete = True
+    last_page = min(total_pages, page + _MAX_PAGES - 1)
+    if total_pages > last_page:
+        complete = False
+        logger.warning(f"OpenAIP {endpoint}: {total_pages} pages, fetching only the first {_MAX_PAGES}")
+    while page < last_page:
+        page += 1
+        result = _make_request(endpoint, {**params, "page": page})
+        if not result:
+            complete = False
+            break
+        batch = result.get("items") or []
+        if not batch:
+            break
+        items.extend(batch)
+    return items, complete
+
+
 def _clamped_dist_m(radius_nm: float) -> int:
     """Clamp an OpenAIP search radius to the API's ~50km `dist` cap.
 
@@ -266,7 +311,7 @@ def get_airspaces(
     # (OpenAIP rate-limiting to empty is a known airspace-layer failure mode).
     cache_key = f"openaip_airspace_{lat:.2f}_{lon:.2f}_{min(radius_nm, OPENAIP_MAX_DIST_M / 1852):.0f}"
     cached = cache.get(cache_key)
-    if cached:
+    if cached is not None:  # a cached empty list is a valid answer, not a miss
         return cached
 
     # Convert nm to meters for the API, clamped to OpenAIP's max `dist`
@@ -277,18 +322,18 @@ def get_airspaces(
     params = {
         "pos": f"{lat},{lon}",
         "dist": dist_m,
-        "limit": 200,
+        "limit": _PAGE_LIMIT,
     }
 
     if airspace_types:
         params["type"] = ",".join(str(t) for t in airspace_types)
 
-    result = _make_request("airspaces", params)
+    fetched = _fetch_all_items("airspaces", params)
 
-    if not result:
+    if fetched is None:
         return []
 
-    items = result.get("items", [])
+    items, complete = fetched
     airspaces = []
 
     for item in items:
@@ -296,7 +341,8 @@ def get_airspaces(
         if airspace:
             airspaces.append(airspace)
 
-    cache.set(cache_key, airspaces, AIRSPACE_CACHE_TTL)
+    if complete:
+        cache.set(cache_key, airspaces, AIRSPACE_CACHE_TTL)
     return airspaces
 
 
@@ -380,7 +426,7 @@ def get_airports(
 
     cache_key = f"openaip_airports_{lat:.2f}_{lon:.2f}_{min(radius_nm, OPENAIP_MAX_DIST_M / 1852):.0f}"
     cached = cache.get(cache_key)
-    if cached:
+    if cached is not None:  # a cached empty list is a valid answer, not a miss
         return cached
 
     # Clamp to OpenAIP's max `dist` (requests above ~200 km / this ceiling return
@@ -391,18 +437,18 @@ def get_airports(
     params = {
         "pos": f"{lat},{lon}",
         "dist": dist_m,
-        "limit": 200,
+        "limit": _PAGE_LIMIT,
     }
 
     if airport_types:
         params["type"] = ",".join(str(t) for t in airport_types)
 
-    result = _make_request("airports", params)
+    fetched = _fetch_all_items("airports", params)
 
-    if not result:
+    if fetched is None:
         return []
 
-    items = result.get("items", [])
+    items, complete = fetched
     airports = []
 
     for item in items:
@@ -410,7 +456,8 @@ def get_airports(
         if airport:
             airports.append(airport)
 
-    cache.set(cache_key, airports, AIRPORTS_CACHE_TTL)
+    if complete:
+        cache.set(cache_key, airports, AIRPORTS_CACHE_TTL)
     return airports
 
 
@@ -475,7 +522,7 @@ def get_navaids(
 
     cache_key = f"openaip_navaids_{lat:.2f}_{lon:.2f}_{min(radius_nm, OPENAIP_MAX_DIST_M / 1852):.0f}"
     cached = cache.get(cache_key)
-    if cached:
+    if cached is not None:  # a cached empty list is a valid answer, not a miss
         return cached
 
     # Clamp to OpenAIP's max `dist` (see get_airports) — unclamped radii 400'd.
@@ -484,15 +531,15 @@ def get_navaids(
     params = {
         "pos": f"{lat},{lon}",
         "dist": dist_m,
-        "limit": 200,
+        "limit": _PAGE_LIMIT,
     }
 
-    result = _make_request("navaids", params)
+    fetched = _fetch_all_items("navaids", params)
 
-    if not result:
+    if fetched is None:
         return []
 
-    items = result.get("items", [])
+    items, complete = fetched
     navaids = []
 
     for item in items:
@@ -500,7 +547,8 @@ def get_navaids(
         if navaid:
             navaids.append(navaid)
 
-    cache.set(cache_key, navaids, AIRPORTS_CACHE_TTL)
+    if complete:
+        cache.set(cache_key, navaids, AIRPORTS_CACHE_TTL)
     return navaids
 
 
@@ -575,21 +623,21 @@ def get_reporting_points(
 
     cache_key = f"openaip_reporting_{lat:.2f}_{lon:.2f}_{radius_nm}"
     cached = cache.get(cache_key)
-    if cached:
+    if cached is not None:  # a cached empty list is a valid answer, not a miss
         return cached
 
     params = {
         "pos": f"{lat},{lon}",
         "dist": _clamped_dist_m(radius_nm),
-        "limit": 200,
+        "limit": _PAGE_LIMIT,
     }
 
-    result = _make_request("reporting-points", params)
+    fetched = _fetch_all_items("reporting-points", params)
 
-    if not result:
+    if fetched is None:
         return []
 
-    items = result.get("items", [])
+    items, complete = fetched
     points = []
 
     for item in items:
@@ -609,7 +657,8 @@ def get_reporting_points(
                 }
             )
 
-    cache.set(cache_key, points, AIRPORTS_CACHE_TTL)
+    if complete:
+        cache.set(cache_key, points, AIRPORTS_CACHE_TTL)
     return points
 
 

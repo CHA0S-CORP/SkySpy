@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { getJsonAuthed } from '../../../../lib/authedJson';
 import { useSocketIOAudio } from '../../../../hooks/socket';
 
 const RANGE_HOURS = { '1h': 1, '6h': 6, '24h': 24, '48h': 48, '7d': 168 };
@@ -21,14 +22,9 @@ export function useRadioFeed(apiBase, range) {
     queryKey: ['v2-radio', apiBase, hours],
     refetchInterval: 60000,
     queryFn: async () => {
-      try {
-        const res = await fetch(`${apiBase}/api/v1/audio?hours=${hours}&limit=100`);
-        if (!res.ok) return [];
-        const data = await res.json();
-        return data.transmissions || data.results || (Array.isArray(data) ? data : []);
-      } catch {
-        return [];
-      }
+      const data = await getJsonAuthed(`${apiBase}/api/v1/audio?hours=${hours}&limit=100`, null);
+      if (!data) return [];
+      return data.transmissions || data.results || (Array.isArray(data) ? data : []);
     },
   });
 

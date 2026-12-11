@@ -334,7 +334,7 @@ class TestPermissionChecks:
             "/api/v1/alerts/rules/",
             {
                 "name": "Test Alert",
-                "rule_type": "military",
+                "type": "military",
                 "operator": "eq",
                 "value": "true",
             },
@@ -352,7 +352,7 @@ class TestPermissionChecks:
             "/api/v1/alerts/rules/",
             {
                 "name": "Operator Alert",
-                "rule_type": "military",
+                "type": "military",
                 "operator": "eq",
                 "value": "true",
                 "priority": "warning",
@@ -412,7 +412,7 @@ class TestPermissionChecks:
             "/api/v1/alerts/rules/",
             {
                 "name": "Admin Alert",
-                "rule_type": "squawk",
+                "type": "squawk",
                 "operator": "eq",
                 "value": "7700",
                 "priority": "critical",

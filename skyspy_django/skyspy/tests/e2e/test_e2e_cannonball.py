@@ -89,9 +89,9 @@ class TestCannonballSessions:
         assert body["count"] == 1
         assert body["sessions"][0]["icao_hex"] == "AE1234"
 
-    def test_end_action(self, api_client, sessions):
+    def test_end_action(self, superuser_client, sessions):
         active, _ = sessions
-        response = api_client.post(f"/api/v1/cannonball/sessions/{active.id}/end/")
+        response = superuser_client.post(f"/api/v1/cannonball/sessions/{active.id}/end/")
         assert response.status_code == status.HTTP_200_OK
         active.refresh_from_db()
         assert active.is_active is False
@@ -113,7 +113,7 @@ class TestCannonballKnownAircraft:
         response = api_client.get("/api/v1/cannonball/known-aircraft/?search=nomatch")
         assert response.json()["count"] == 0
 
-    def test_create_and_retrieve(self, api_client):
+    def test_create_and_retrieve(self, superuser_client):
         payload = {
             "icao_hex": "A0F0F0",
             "registration": "N5FBI",
@@ -121,7 +121,7 @@ class TestCannonballKnownAircraft:
             "agency_type": "federal",
             "agency_state": "DC",
         }
-        response = api_client.post("/api/v1/cannonball/known-aircraft/", payload, format="json")
+        response = superuser_client.post("/api/v1/cannonball/known-aircraft/", payload, format="json")
         assert response.status_code == status.HTTP_201_CREATED
         assert CannonballKnownAircraft.objects.filter(icao_hex="A0F0F0").exists()
 
@@ -139,9 +139,9 @@ class TestCannonballKnownAircraft:
         assert missing["found"] is False
         assert missing["icao_hex"] == "BBBBBB"
 
-    def test_verify_action(self, api_client, db):
+    def test_verify_action(self, superuser_client, db):
         ac = CannonballKnownAircraft.objects.create(icao_hex="A1A1A1", agency_name="Unverified Agency", verified=False)
-        response = api_client.post(f"/api/v1/cannonball/known-aircraft/{ac.id}/verify/")
+        response = superuser_client.post(f"/api/v1/cannonball/known-aircraft/{ac.id}/verify/")
         assert response.status_code == status.HTTP_200_OK
         ac.refresh_from_db()
         assert ac.verified is True
@@ -166,17 +166,17 @@ class TestCannonballAlerts:
         assert body["count"] == 1
         assert body["unacknowledged"] == 1
 
-    def test_acknowledge(self, api_client, sessions):
+    def test_acknowledge(self, superuser_client, sessions):
         alert = _make_alert(sessions[0])
-        response = api_client.post(f"/api/v1/cannonball/alerts/{alert.id}/acknowledge/")
+        response = superuser_client.post(f"/api/v1/cannonball/alerts/{alert.id}/acknowledge/")
         assert response.status_code == status.HTTP_200_OK
         alert.refresh_from_db()
         assert alert.acknowledged is True
 
-    def test_acknowledge_all(self, api_client, sessions):
+    def test_acknowledge_all(self, superuser_client, sessions):
         _make_alert(sessions[0])
         _make_alert(sessions[0])
-        response = api_client.post("/api/v1/cannonball/alerts/acknowledge-all/")
+        response = superuser_client.post("/api/v1/cannonball/alerts/acknowledge-all/")
         assert response.status_code == status.HTTP_200_OK
         assert response.json()["acknowledged"] == 2
         assert CannonballAlert.objects.filter(acknowledged=False).count() == 0

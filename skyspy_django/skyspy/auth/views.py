@@ -8,7 +8,6 @@ Provides endpoints for:
 - Password change
 """
 
-import contextlib
 import logging
 
 from django.conf import settings
@@ -114,9 +113,11 @@ class LoginView(APIView):
         try:
             target_user = User.objects.get(username=username)
         except User.DoesNotExist:
-            # Try email as username
-            with contextlib.suppress(User.DoesNotExist):
-                target_user = User.objects.get(email=username)
+            # Try email as username — only when unambiguous (email isn't
+            # unique; .get() raised MultipleObjectsReturned -> 500).
+            candidates = list(User.objects.filter(email=username)[:2])
+            if len(candidates) == 1:
+                target_user = candidates[0]
 
         # Check if account is disabled before attempting authentication
         if target_user and not target_user.is_active:
@@ -484,7 +485,18 @@ class OIDCCallbackView(APIView):
         from django.utils.html import escape
 
         # Properly JSON-encode the response data to prevent XSS
-        json_data = json.dumps(response_data)
+        # json.dumps alone is NOT safe inside <script>: a "</script>" or "<!--"
+        # in any string value (display name, email, error text from the IdP)
+        # ends the script element and injects markup. Escape the HTML-significant
+        # characters and the JS line separators as \uXXXX — still valid JSON/JS.
+        json_data = (
+            json.dumps(response_data)
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("&", "\\u0026")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
 
         # Escape the redirect URL for use in JavaScript string
         escaped_redirect_url = escape(redirect_url).replace("\\", "\\\\").replace("'", "\\'")

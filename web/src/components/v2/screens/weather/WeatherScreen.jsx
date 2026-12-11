@@ -10,6 +10,7 @@ import { getTurbulenceSeverity } from '../../../../hooks/useTurbulenceOverlay';
 import { WeatherMap } from './WeatherMap';
 import { MetarStrip } from './MetarStrip';
 import { PirepCard } from './PirepCard';
+import { normalizePirep, pirepHasHazard } from './normalizePirep';
 
 const WX_TABS = ['Overview', 'Turbulence', 'METARs', 'PIREPs'];
 const OVERLAYS = { metars: true, pireps: true, airspace: true };
@@ -79,7 +80,9 @@ export function WeatherScreen({
   const sectorMeta = turbLevelMeta(sector.level);
 
   const metars = aviationData?.metars || [];
-  const pireps = aviationData?.pireps || [];
+  // Normalize once: the socket payload's field names differ from REST's.
+  const rawPireps = aviationData?.pireps;
+  const pireps = useMemo(() => (rawPireps || []).map(normalizePirep), [rawPireps]);
 
   // Aircraft flagged at risk that also carry a live position (for the map).
   const atRiskWithPos = useMemo(
@@ -98,10 +101,7 @@ export function WeatherScreen({
     () => [...metars].sort((a, b) => (catRank[a.fltCat] ?? 4) - (catRank[b.fltCat] ?? 4)),
     [metars]
   );
-  const pirepsWithHazard = useMemo(
-    () => pireps.filter((p) => p.turbType || p.iceType || p.report_type === 'UUA'),
-    [pireps]
-  );
+  const pirepsWithHazard = useMemo(() => pireps.filter(pirepHasHazard), [pireps]);
 
   const map = (
     <WeatherMap
@@ -248,7 +248,7 @@ export function WeatherScreen({
                 )}
                 <div className="v2-wx__pireps">
                   {pirepsWithHazard.slice(0, 4).map((p, i) => (
-                    <PirepCard key={p.pirep_id || i} pirep={p} />
+                    <PirepCard key={p.id ?? i} pirep={p} />
                   ))}
                 </div>
               </section>
@@ -317,7 +317,7 @@ export function WeatherScreen({
             {pireps.length === 0 && <p className="v2-wx__empty">No recent PIREPs in range.</p>}
             <div className="v2-wx__pireps v2-wx__pireps--grid">
               {pireps.map((p, i) => (
-                <PirepCard key={p.pirep_id || i} pirep={p} />
+                <PirepCard key={p.id ?? i} pirep={p} />
               ))}
             </div>
           </section>
@@ -399,7 +399,12 @@ function TurbAdvisoryList({ cards, detailed }) {
           </span>
           {detailed && a.valid_to && (
             <span className="v2-wx__advvalid">
-              until {new Date(a.valid_to).toLocaleTimeString('en-US', { hour12: false })}Z
+              until{' '}
+              {new Date(a.valid_to).toLocaleTimeString('en-US', {
+                hour12: false,
+                timeZone: 'UTC',
+              })}
+              Z
             </span>
           )}
         </li>

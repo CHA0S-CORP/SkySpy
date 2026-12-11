@@ -40,8 +40,12 @@ export function ConfigField({
 
   const handleChange = useCallback(
     (e) => {
-      const newValue = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
-      onChange(config.key, newValue);
+      // The bulk-update API takes {key: string} (DictField(child=CharField)) and
+      // DRF's CharField rejects raw booleans, so every value leaves here as a
+      // string — a checkbox becomes 'true' / 'false'.
+      const newValue =
+        e.target.type === 'checkbox' ? (e.target.checked ? 'true' : 'false') : e.target.value;
+      onChange(config.key, String(newValue ?? ''));
     },
     [config.key, onChange]
   );
@@ -62,7 +66,10 @@ export function ConfigField({
         <div className="config-field-secret">
           <input
             type="password"
-            value={value || ''}
+            // `value` is the server mask ("****") until the user edits. Bind the
+            // input to the pending edit only, so typing replaces the secret
+            // instead of appending to the mask.
+            value={hasChange ? (value ?? '') : ''}
             onChange={handleChange}
             disabled={isDisabled}
             className={`config-input ${hasChange ? 'config-input-changed' : ''}`}
@@ -87,7 +94,9 @@ export function ConfigField({
         <div className="config-field-secret">
           <input
             type="text"
-            value={revealedValue ?? value ?? ''}
+            // Once edited, show the pending value — binding to the revealed
+            // secret froze the field and saved "<old secret><last key>".
+            value={hasChange ? (value ?? '') : (revealedValue ?? '')}
             onChange={handleChange}
             disabled={isDisabled}
             className={`config-input ${hasChange ? 'config-input-changed' : ''}`}

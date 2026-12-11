@@ -456,6 +456,62 @@ func GeoToRadar(distance, bearing, maxRange float64, centerX, centerY, maxRadius
 	return x, y
 }
 
+// clipSegmentToRange clips the segment between two points given in polar form
+// (distance, bearing in degrees from the radar center) against the circle of
+// radius maxRange. It returns the visible part, again in polar form, and
+// whether any part of the segment is inside the circle.
+func clipSegmentToRange(dist1, brg1, dist2, brg2, maxRange float64) (d1, b1, d2, b2 float64, visible bool) {
+	if maxRange <= 0 {
+		return 0, 0, 0, 0, false
+	}
+	if dist1 <= maxRange && dist2 <= maxRange {
+		return dist1, brg1, dist2, brg2, true
+	}
+
+	// Local planar frame: x = east, y = north.
+	toXY := func(dist, brg float64) (x, y float64) {
+		rad := brg * math.Pi / 180
+		return dist * math.Sin(rad), dist * math.Cos(rad)
+	}
+	x1, y1 := toXY(dist1, brg1)
+	x2, y2 := toXY(dist2, brg2)
+	dx, dy := x2-x1, y2-y1
+
+	// |P1 + t*(P2-P1)|^2 = maxRange^2, t in [0, 1]
+	a := dx*dx + dy*dy
+	if a == 0 {
+		return 0, 0, 0, 0, false // degenerate segment outside the circle
+	}
+	b := 2 * (x1*dx + y1*dy)
+	c := x1*x1 + y1*y1 - maxRange*maxRange
+	disc := b*b - 4*a*c
+	if disc <= 0 {
+		return 0, 0, 0, 0, false // misses (or only grazes) the circle
+	}
+	sq := math.Sqrt(disc)
+	t0 := math.Max((-b-sq)/(2*a), 0)
+	t1 := math.Min((-b+sq)/(2*a), 1)
+	if t0 >= t1 {
+		return 0, 0, 0, 0, false
+	}
+
+	toPolar := func(t float64) (dist, brg float64) {
+		x, y := x1+t*dx, y1+t*dy
+		dist = math.Min(math.Hypot(x, y), maxRange)
+		brg = math.Mod(math.Atan2(x, y)*180/math.Pi+360, 360)
+		return dist, brg
+	}
+	d1, b1 = dist1, brg1
+	if t0 > 0 {
+		d1, b1 = toPolar(t0)
+	}
+	d2, b2 = dist2, brg2
+	if t1 < 1 {
+		d2, b2 = toPolar(t1)
+	}
+	return d1, b1, d2, b2, true
+}
+
 // BresenhamLine generates points along a line using Bresenham's algorithm
 func BresenhamLine(x1, y1, x2, y2 int) [][2]int {
 	var points [][2]int
@@ -550,14 +606,19 @@ func RenderOverlayToRadar(overlay *GeoOverlay, centerLat, centerLon, maxRange fl
 
 				dist1 := HaversineDistance(centerLat, centerLon, p1.Lat, p1.Lon)
 				dist2 := HaversineDistance(centerLat, centerLon, p2.Lat, p2.Lon)
-
-				// Skip if both points are way out of range
-				if dist1 > maxRange*1.5 && dist2 > maxRange*1.5 {
-					continue
-				}
-
 				brg1 := BearingBetween(centerLat, centerLon, p1.Lat, p1.Lon)
 				brg2 := BearingBetween(centerLat, centerLon, p2.Lat, p2.Lon)
+
+				// Clip the segment against the range circle. Clamping an
+				// out-of-range endpoint onto the rim (what GeoToRadar does)
+				// bends the line: it would be drawn towards the far point's
+				// bearing instead of along the real segment, and a segment
+				// lying entirely outside would smear along the rim.
+				var visible bool
+				dist1, brg1, dist2, brg2, visible = clipSegmentToRange(dist1, brg1, dist2, brg2, maxRange)
+				if !visible {
+					continue
+				}
 
 				x1, y1 := GeoToRadar(dist1, brg1, maxRange, centerX, centerY, maxRadius)
 				x2, y2 := GeoToRadar(dist2, brg2, maxRange, centerX, centerY, maxRadius)

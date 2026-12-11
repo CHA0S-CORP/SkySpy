@@ -38,8 +38,20 @@ async def authenticate_socket(auth: dict | None) -> tuple[User, str | None, list
     """
     auth_mode = getattr(settings, "AUTH_MODE", "hybrid")
 
-    # Public mode - allow anonymous access
+    # Public mode - anonymous access is always allowed, but a supplied token is
+    # still honoured so a signed-in user is identified. The request gate needs
+    # that identity: write/sensitive request types require authentication even
+    # in public mode, and owner-scoped handlers key on the session user. An
+    # invalid/expired token silently falls back to anonymous (never rejected).
     if auth_mode == "public":
+        token = auth.get("token") if isinstance(auth, dict) else None
+        if token and isinstance(token, str):
+            user = await _validate_jwt(token)
+            if user:
+                return user, None, None
+            user, scopes = await _validate_api_key(token)
+            if user:
+                return user, None, scopes
         logger.debug("Socket.IO auth: public mode, allowing anonymous access")
         return AnonymousUser(), None, None
 

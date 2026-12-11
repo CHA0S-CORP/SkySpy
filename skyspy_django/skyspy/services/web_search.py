@@ -90,21 +90,39 @@ def _wikipedia_summary(title: str) -> dict | None:
         return None
     page = (data.get("content_urls", {}).get("desktop", {}) or {}).get("page") or data.get("canonicalurl")
     thumb = (data.get("thumbnail") or {}).get("source")
-    original = (data.get("originalimage") or {}).get("source")
+    original_meta = data.get("originalimage") or {}
+    original = original_meta.get("source")
     # Drop non-photo lead images (flags/logos/vector icons).
     if thumb and _BAD_IMAGE_RE.search(thumb):
         thumb = original = None
+    image = None
+    if thumb:
+        orig_width = original_meta.get("width")
+        orig_width = orig_width if isinstance(orig_width, int) and orig_width > 0 else None
+        if orig_width is not None and orig_width < _CARD_PHOTO_WIDTH and original:
+            # The source is smaller than our target: Wikimedia refuses to render a
+            # thumbnail wider than the original, so use the original as-is.
+            image = original
+        else:
+            image = _scale_commons_thumb(thumb, _CARD_PHOTO_WIDTH)
     return {
         "title": data.get("title") or title,
         "extract": extract,
         "url": page,
-        "image": _scale_commons_thumb(thumb, 960) if thumb else None,
+        "image": image,
         "image_full": original or thumb,
     }
 
 
+# Target width (px) for a card's cached type photo.
+_CARD_PHOTO_WIDTH = 960
+
+
 def _scale_commons_thumb(url: str, width: int) -> str:
-    """Rewrite a Wikimedia thumbnail URL to a target width (bounds image size)."""
+    """Rewrite a Wikimedia thumbnail URL to a target width (bounds image size).
+
+    Callers must not ask for more than the original's width when they know it —
+    see ``_wikipedia_summary`` — since Wikimedia won't upscale."""
     return re.sub(r"/(\d+)px-", f"/{width}px-", url) if url else url
 
 

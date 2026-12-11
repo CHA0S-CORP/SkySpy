@@ -238,3 +238,25 @@ export function filtersActive(f) {
 export function overlaysActiveCount(o) {
   return OVERLAY_DEFS.reduce((n, d) => n + (o[d.key] && d.key !== 'rangeRings' ? 1 : 0), 0);
 }
+
+/**
+ * Leaflet bounds are un-normalized (a panned world copy yields lng like 200..280,
+ * a wide low-zoom view can span past ±180). The server stores lon in [-180,180],
+ * so wrap the box; a view that covers the whole world or straddles the
+ * antimeridian widens to the full longitude range (the canvas culls the rest).
+ * @param {import('leaflet').LatLngBounds} b
+ */
+export function normalizeBbox(b) {
+  const wrap = (lng) => ((((lng + 180) % 360) + 360) % 360) - 180;
+  const north = Math.min(90, b.getNorth());
+  const south = Math.max(-90, b.getSouth());
+  const rawWest = b.getWest();
+  const rawEast = b.getEast();
+  let west = wrap(rawWest);
+  let east = wrap(rawEast);
+  if (rawEast - rawWest >= 360 || west > east) {
+    west = -180;
+    east = 180;
+  }
+  return { north, south, east, west };
+}

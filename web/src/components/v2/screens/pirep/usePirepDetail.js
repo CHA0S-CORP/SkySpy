@@ -1,9 +1,10 @@
 import { useMemo } from 'react';
+import { authFetch } from '../../../../lib/tokenRefresh';
 import { useQuery } from '@tanstack/react-query';
 
 async function getJson(url) {
   try {
-    const res = await fetch(url);
+    const res = await authFetch(url);
     if (!res.ok) return null;
     const ct = res.headers.get('content-type');
     if (!ct || !ct.includes('application/json')) return null;

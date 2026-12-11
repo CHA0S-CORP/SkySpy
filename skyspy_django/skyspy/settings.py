@@ -385,6 +385,14 @@ if AUTH_MODE == "private":
 elif AUTH_MODE == "hybrid":
     _DRF_PERMISSION_CLASSES = ["skyspy.auth.permissions.IsAuthenticatedOrPublic"]
 
+_num_proxies_raw = get_env("NUM_PROXIES", "1")
+try:
+    _NUM_PROXIES = int(_num_proxies_raw) if str(_num_proxies_raw).strip() != "" else None
+except ValueError:
+    _NUM_PROXIES = 1
+if _NUM_PROXIES is not None and _NUM_PROXIES < 0:
+    _NUM_PROXIES = 1
+
 REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": _DRF_PERMISSION_CLASSES,
     "DEFAULT_AUTHENTICATION_CLASSES": _DRF_AUTH_CLASSES,
@@ -421,7 +429,19 @@ REST_FRAMEWORK = {
         # so alert CRUD volume never shares the login `auth` bucket (which would
         # let rule browsing burn the brute-force login budget, and vice versa).
         "alert_write": get_env("API_THROTTLE_ALERT_WRITE", "60/minute"),
+        # LLM-backed endpoints (assistant ask/suggest/stream, NOTAM AI summary/brief).
+        "llm": get_env("API_THROTTLE_LLM", "20/minute"),
+        # Mobile / Cannonball position polling (~1 Hz clients).
+        "mobile_position": get_env("API_THROTTLE_MOBILE_POSITION", "120/minute"),
     },
+    # Number of trusted reverse proxies in front of Django. DRF throttles key
+    # anonymous callers by IP; with this unset DRF trusts the LEFT-most
+    # X-Forwarded-For entry, which the client controls — rotating that header
+    # mints a fresh throttle bucket per request (login brute-force, LLM, lookups).
+    # With N set, DRF takes the Nth address from the RIGHT (the one appended by
+    # the outermost trusted proxy). 1 = the bundled nginx. 0 = no proxy (use
+    # REMOTE_ADDR, ignore the header). Empty = legacy trust-the-header behavior.
+    "NUM_PROXIES": _NUM_PROXIES,
 }
 
 
@@ -793,6 +813,20 @@ ASSISTANT_MODEL = get_env("ASSISTANT_MODEL", "") or LLM_MODEL
 # tool chains would overflow the context (see ASSISTANT_CONTEXT_WINDOW).
 ASSISTANT_MAX_STEPS = get_env("ASSISTANT_MAX_STEPS", "20", int)
 ASSISTANT_MAX_STEPS_COMPACT = get_env("ASSISTANT_MAX_STEPS_COMPACT", "8", int)
+# Query-time tool retrieval (category routing). Binds only the tools whose
+# category keywords match the query (plus an always-on core), instead of all ~53
+# every request — the tool schemas otherwise dominate input tokens, worst on
+# small compact-mode windows. Falls back to the FULL toolset when the query is
+# unspecific (no/near-all category match), so it only prunes clearly-scoped
+# questions and never drops a tool a plain query needs. See
+# services/assistant/tools.py::select_tool_funcs.
+ASSISTANT_TOOL_RETRIEVAL = get_env("ASSISTANT_TOOL_RETRIEVAL", "True", bool)
+# Shadow mode: bind the FULL toolset (answer quality untouched) but log, per
+# query, which tools the agent actually called that a live prune WOULD have
+# withheld ("missed"). Aggregate the assistant.routing_shadow logs over real
+# traffic to measure routing recall before trusting the prune. Overrides
+# ASSISTANT_TOOL_RETRIEVAL for the bound set (nothing is pruned while shadowing).
+ASSISTANT_TOOL_RETRIEVAL_SHADOW = get_env("ASSISTANT_TOOL_RETRIEVAL_SHADOW", "False", bool)
 ASSISTANT_TIMEOUT = get_env("ASSISTANT_TIMEOUT", "120", int)
 # Context-window budget knobs. Raise for large-context models to let tools return
 # more and conversations run longer; keep low on RPi/small models. Defaults match

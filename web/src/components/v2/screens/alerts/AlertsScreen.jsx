@@ -104,11 +104,9 @@ export function AlertsScreen({
     const top = (realtimeAlerts || [])[0];
     if (!top) return;
     const key = inboxKey(top);
-    if (lastSeenKeyRef.current === null) {
-      // Prime on first render so we don't chime for the initial snapshot.
-      lastSeenKeyRef.current = key;
-      return;
-    }
+    // realtimeAlerts holds only alerts that arrived over the socket since this
+    // screen mounted (it starts empty — there is no initial snapshot), so the
+    // very first entry is a genuinely new alert and must chime too.
     if (key === lastSeenKeyRef.current) return;
     lastSeenKeyRef.current = key;
 
@@ -143,33 +141,34 @@ export function AlertsScreen({
     );
   };
 
-  const onCreate = async (payload) => {
+  // Both resolve to true only when the server accepted the rule; the modal
+  // keeps the form open (and its contents) on false.
+  const saveRule = async (event, payload, failMsg, okMsg) => {
     if (!wsRequest || !wsConnected) {
       toast('Not connected to server');
-      return;
+      return false;
     }
-    const result = await wsRequest('alert-rule-create', payload);
-    if (result?.error) {
-      toast('Failed to create rule');
-      return;
+    let result;
+    try {
+      result = await wsRequest(event, payload);
+    } catch {
+      toast(failMsg);
+      return false;
     }
-    toast('Alert rule created');
+    if (!result || result.error) {
+      toast(typeof result?.error === 'string' ? `${failMsg}: ${result.error}` : failMsg);
+      return false;
+    }
+    toast(okMsg);
     refetch();
+    return true;
   };
 
-  const onUpdate = async (payload) => {
-    if (!wsRequest || !wsConnected) {
-      toast('Not connected to server');
-      return;
-    }
-    const result = await wsRequest('alert-rule-update', payload);
-    if (result?.error) {
-      toast('Failed to update rule');
-      return;
-    }
-    toast('Alert rule updated');
-    refetch();
-  };
+  const onCreate = (payload) =>
+    saveRule('alert-rule-create', payload, 'Failed to create rule', 'Alert rule created');
+
+  const onUpdate = (payload) =>
+    saveRule('alert-rule-update', payload, 'Failed to update rule', 'Alert rule updated');
 
   const openCreate = () => {
     setEditingRule(null);

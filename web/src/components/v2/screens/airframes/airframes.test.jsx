@@ -99,6 +99,44 @@ describe('AirframesScreen LLM card-generation gate', () => {
     expect(tile.textContent).not.toContain('SIGN IN TO GENERATE');
   });
 
+  it('stays locked for an anonymous visitor in public mode even though hasPermission() is true', async () => {
+    // hasPermission() returns true for everyone in public mode; the LLM gate
+    // must not be derived from it.
+    authState = {
+      config: { devMode: false, publicMode: true },
+      hasPermission: () => true,
+      isAuthenticated: false,
+      user: null,
+    };
+    renderScreen();
+    const tile = await screen.findByTestId('af-ghost-ZZZZ', {}, { timeout: 5000 });
+    expect(tile.textContent).toContain('SIGN IN TO GENERATE');
+  });
+
+  it('unlocks for a signed-in user holding assistant.view', async () => {
+    authState = {
+      config: { devMode: false, publicMode: true },
+      hasPermission: () => true,
+      isAuthenticated: true,
+      user: { permissions: ['assistant.view'] },
+    };
+    renderScreen();
+    const tile = await screen.findByTestId('af-ghost-ZZZZ', {}, { timeout: 5000 });
+    expect(tile.textContent).toContain('GENERATE CARD');
+  });
+
+  it('stays locked for a signed-in user without assistant.view', async () => {
+    authState = {
+      config: { devMode: false },
+      hasPermission: () => true,
+      isAuthenticated: true,
+      user: { permissions: ['aircraft.view'] },
+    };
+    renderScreen();
+    const tile = await screen.findByTestId('af-ghost-ZZZZ', {}, { timeout: 5000 });
+    expect(tile.textContent).toContain('SIGN IN TO GENERATE');
+  });
+
   it('shows a sign-in CTA when LLM generation is gated (anonymous)', async () => {
     authState = { config: { devMode: false }, hasPermission: () => false };
     renderScreen();

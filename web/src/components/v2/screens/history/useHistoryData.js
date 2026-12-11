@@ -1,18 +1,9 @@
 import { useQuery } from '@tanstack/react-query';
+import { getJsonAuthed } from '../../../../lib/authedJson';
 
 export const RANGE_HOURS = { '1h': 1, '6h': 6, '24h': 24, '48h': 48, '7d': 168 };
 
-async function getJson(url, fallback = []) {
-  try {
-    const res = await fetch(url);
-    if (!res.ok) return fallback;
-    const ct = res.headers.get('content-type');
-    if (!ct || !ct.includes('application/json')) return fallback;
-    return await res.json();
-  } catch {
-    return fallback;
-  }
-}
+const getJson = (url, fallback = []) => getJsonAuthed(url, fallback);
 
 function asList(data, ...keys) {
   if (Array.isArray(data)) return data;
@@ -101,10 +92,10 @@ export function useHistoryData(apiBase, range, tab, archiveIcao = '') {
   });
 
   const pireps = useQuery({
-    queryKey: ['v2-history-pireps', apiBase],
+    queryKey: ['v2-history-pireps', apiBase, hours],
     enabled: tab === 'pireps',
     queryFn: async () => {
-      const data = await getJson(`${apiBase}/api/v1/aviation/pireps/`, {});
+      const data = await getJson(`${apiBase}/api/v1/aviation/pireps/?hours=${hours}`, {});
       return asList(data, 'data', 'pireps', 'results');
     },
   });

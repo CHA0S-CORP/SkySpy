@@ -12,6 +12,28 @@ export function altitudeOf(a) {
   return typeof alt === 'number' ? alt : 0; // 'ground' → 0
 }
 
+/**
+ * True when the aircraft has NO altitude information at all (Mode-S only /
+ * position-less targets). altitudeOf() still returns 0 for these so numeric
+ * callers stay simple, but they must not be reported as "on the ground".
+ * @param {object} a
+ */
+export function altitudeUnknown(a) {
+  const alt = a.alt ?? a.alt_baro ?? a.alt_geom;
+  return alt == null && a.on_ground !== true;
+}
+
+/**
+ * Known to be on the ground: an explicit flag, the 'ground' altitude string,
+ * or a non-positive numeric altitude. Unknown altitude is NOT ground.
+ * @param {object} a
+ */
+export function isOnGround(a) {
+  if (a.on_ground === true) return true;
+  if (altitudeUnknown(a)) return false;
+  return altitudeOf(a) <= 0;
+}
+
 /** @param {object} a */
 export function isAirborne(a) {
   return altitudeOf(a) > 0;
@@ -76,7 +98,7 @@ export const FILTER_TESTS = {
   military: (a) => categoryOf(a) === 'military',
   climbing: (a) => (a.vr ?? 0) > 0,
   descending: (a) => (a.vr ?? 0) < 0,
-  ground: (a) => !isAirborne(a),
+  ground: (a) => isOnGround(a),
   interesting: (a) => categoryOf(a) === 'military' || EMERGENCY_SQUAWKS.includes(a.squawk),
   highalt: (a) => altitudeOf(a) >= 10000,
   lowalt: (a) => altitudeOf(a) > 0 && altitudeOf(a) < 2000,
@@ -161,7 +183,10 @@ export function selectAircraft(
  */
 export function toRow(a) {
   const alt = altitudeOf(a);
-  const air = alt > 0;
+  const altUnknown = altitudeUnknown(a);
+  // Unknown altitude is styled like an airborne target (it is being received)
+  // but shows a dash instead of claiming "ground".
+  const air = alt > 0 || altUnknown;
   const cat = categoryOf(a);
   const cc = CATEGORY_COLORS[cat];
   const barCount = barsFromRssi(a.rssi);
@@ -213,8 +238,8 @@ export function toRow(a) {
     accent: air ? cc : 'transparent',
     icaoColor: air ? 'var(--txt)' : 'var(--dim)',
     csColor: air ? cc : 'var(--dim)',
-    altDisp: air ? alt.toLocaleString('en-US') : 'ground',
-    altUnit: air ? 'ft' : '',
+    altDisp: altUnknown ? '—' : air ? alt.toLocaleString('en-US') : 'ground',
+    altUnit: air && !altUnknown ? 'ft' : '',
     altColor: air ? 'var(--txt)' : 'var(--dim2)',
     spd: Math.round(a.gs ?? 0),
     spdColor: air ? 'var(--txt)' : 'var(--dim2)',

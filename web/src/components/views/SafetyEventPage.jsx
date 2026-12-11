@@ -14,6 +14,7 @@ import { EventAiSummary } from '../safety/EventAiSummary';
 
 // Extracted hook
 import { useSafetyEventData } from '../../hooks/useSafetyEventData';
+import { normalizeSafetyEvent } from '../safety/normalizeSafetyEvent';
 
 // Enhanced slider and animation styles
 const sliderStyles = `
@@ -85,8 +86,18 @@ export function SafetyEventPage({
   const flightGraphsRef = useRef(null);
 
   // Use extracted data hook
-  const { event, loading, error, trackData, acknowledged, acknowledging, acknowledgeEvent } =
-    useSafetyEventData({ eventId, apiBase, wsRequest, wsConnected });
+  const {
+    event: rawEvent,
+    loading,
+    error,
+    trackData,
+    acknowledged,
+    acknowledging,
+    acknowledgeEvent,
+  } = useSafetyEventData({ eventId, apiBase, wsRequest, wsConnected });
+  // The socket payload and the REST serializer name the second aircraft and the
+  // position differently; give every child one consistent shape.
+  const event = useMemo(() => normalizeSafetyEvent(rawEvent), [rawEvent]);
 
   // Get interpolated position along a track
   const getInterpolatedPosition = useCallback((track, percentage) => {
@@ -115,7 +126,9 @@ export function SafetyEventPage({
         animationFrameRef.current = null;
       }
 
-      let pos = replayState.position <= 0 ? 0 : replayState.position;
+      // Pressing Play at the end restarts from the beginning (it used to tick
+      // once at 100 and stop immediately).
+      let pos = replayState.position <= 0 || replayState.position >= 100 ? 0 : replayState.position;
       let lastTime = performance.now();
 
       const animate = (currentTime) => {
@@ -276,8 +289,8 @@ export function SafetyEventPage({
           <button
             className="sep-back-btn"
             onClick={() => {
-              window.location.hash = '#history?data=safety';
-              onClose?.();
+              if (onClose) onClose();
+              else window.location.hash = '#history?data=safety';
             }}
           >
             <ArrowLeft size={18} /> Return to Safety Events

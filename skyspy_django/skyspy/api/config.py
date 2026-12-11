@@ -55,7 +55,15 @@ class ConfigViewSet(viewsets.ViewSet):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [HasSystemManagePermission]
-    throttle_classes = [AuthRateThrottle]
+
+    def get_throttles(self):
+        # The strict `auth` bucket (5/min, shared with login) applies to config
+        # WRITES only; as a class-level throttle it also capped the admin
+        # screen's reads and let config browsing burn the login budget.
+        if self.request.method not in ("GET", "HEAD", "OPTIONS"):
+            return [AuthRateThrottle()]
+        return super().get_throttles()
+
     # Allow dots in lookup field (for keys like 'safety.vs_change_threshold')
     lookup_field = "pk"
     lookup_value_regex = r"[^/]+"
@@ -313,17 +321,16 @@ class ConfigViewSet(viewsets.ViewSet):
         hours = request.query_params.get("hours")
         if hours:
             try:
-                hours = int(hours)
-                cutoff = timezone.now() - timezone.timedelta(hours=hours)
+                cutoff = timezone.now() - timezone.timedelta(hours=max(1, min(int(hours), 24 * 365 * 5)))
                 queryset = queryset.filter(changed_at__gte=cutoff)
-            except ValueError:
+            except (ValueError, TypeError):
                 pass
 
         # Limit results
         limit = request.query_params.get("limit", 100)
         try:
-            limit = min(int(limit), 500)
-        except ValueError:
+            limit = max(1, min(int(limit), 500))
+        except (ValueError, TypeError):
             limit = 100
 
         queryset = queryset.order_by("-changed_at")[:limit]
@@ -518,7 +525,8 @@ class TaskMetricsView(viewsets.ViewSet):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [HasSystemManagePermission]
-    throttle_classes = [AuthRateThrottle]
+    # Read-only metrics polled by the admin screen: global user rate, not the
+    # 5/min login `auth` bucket.
 
     @extend_schema(
         summary="Get task metrics",
