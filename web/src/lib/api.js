@@ -6,7 +6,7 @@
  */
 
 import { getClientId } from './clientId';
-import { withAuth } from './authHeader';
+import { authFetch } from './tokenRefresh';
 
 const API_BASE = '/api/v1';
 
@@ -139,11 +139,13 @@ async function apiRequest(endpoint, options = {}) {
   // to this browser in public AUTH_MODE; ignored by other endpoints. withAuth
   // attaches the JWT bearer when signed in — required for authed endpoints in
   // bearer-only mode (JWT_AUTH_COOKIE=False); harmless (omitted) when anonymous.
-  const headers = withAuth({
+  // The bearer itself is attached by authFetch, which also refreshes the token
+  // and replays the request once when the server answers 401.
+  const headers = {
     'Content-Type': 'application/json',
     'X-Client-Id': getClientId(),
     ...customHeaders,
-  });
+  };
 
   // Set up abort controller for timeout
   const controller = new AbortController();
@@ -164,7 +166,7 @@ async function apiRequest(endpoint, options = {}) {
   let response;
   try {
     // Make the request
-    response = await fetch(url, fetchOptions);
+    response = await authFetch(url, fetchOptions);
   } catch (err) {
     clearTimeout(timeoutId);
 

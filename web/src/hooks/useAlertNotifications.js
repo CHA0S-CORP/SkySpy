@@ -1,5 +1,20 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useToastContextSafe } from './useToast';
+import { inboxKey } from './useAlertInbox';
+
+// Client-side alert sink settings, written by the Alerts screen
+// ({ sound, browser }); browser push defaults to off.
+const LOCAL_SINK_KEY = 'skyspy-alert-channels';
+
+/** Whether the user enabled browser push in the Alerts settings. */
+function browserPushEnabled() {
+  try {
+    const v = JSON.parse(localStorage.getItem(LOCAL_SINK_KEY));
+    return !!(v && typeof v === 'object' && v.browser);
+  } catch {
+    return false;
+  }
+}
 
 // Helper to safely parse JSON from fetch response
 const safeJson = async (res) => {
@@ -245,14 +260,22 @@ export function useAlertNotifications(options = {}) {
       // Play alert sound
       playAlertSound(alertData.severity || alertData.priority);
 
-      // Show browser notification if enabled
-      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      // Show browser notification only when the user's Alerts "browser push"
+      // setting is on (permission alone is not consent — it may have been
+      // granted before the toggle was switched off).
+      if (
+        browserPushEnabled() &&
+        typeof Notification !== 'undefined' &&
+        Notification.permission === 'granted'
+      ) {
         const severity = alertData.severity || alertData.priority || 'info';
         new Notification(alertData.rule_name || 'SkySpy Alert', {
           body:
             alertData.message || `Aircraft ${alertData.callsign || alertData.hex} triggered alert`,
           icon: '/static/favicon.svg',
-          tag: `alert-${alertData.id || Date.now()}`,
+          // Same tag the Alerts screen uses for its own push, so the browser
+          // collapses the two into one notification when that screen is open.
+          tag: `alert-${inboxKey(alertData)}`,
           requireInteraction: severity === 'critical' || severity === 'emergency',
         });
       }

@@ -27,9 +27,11 @@ export function useDraggable(
 
       setIsDragging(true);
       const rect = e.currentTarget.getBoundingClientRect();
+      // Also bound to onTouchStart: TouchEvent has no clientX/clientY
+      const point = e.touches?.[0] ?? e;
       dragStartRef.current = {
-        x: e.clientX,
-        y: e.clientY,
+        x: point.clientX,
+        y: point.clientY,
         startX: position.x ?? rect.left,
         startY: position.y ?? rect.top,
       };

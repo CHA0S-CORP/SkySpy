@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { aircraftArrowIcon, cssColor } from '../../../../utils/mapMarkerIcon';
+import { escapeHtml } from '../../../../lib/sanitize';
 
 const CARTO_DARK = 'https://{s}.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}{r}.png';
 const CARTO_ATTR = '© OpenStreetMap contributors © CARTO';
@@ -100,10 +101,13 @@ export function AcarsRouteMap({ points = [] }) {
           : dotIcon(color, p.role === 'waypoint' ? 8 : 12);
       L.marker([p.lat, p.lon], { icon })
         .addTo(group)
-        .bindTooltip(`${p.name}${p.label && p.label !== p.name ? ` · ${p.label}` : ''}`, {
-          direction: 'top',
-          offset: [0, -6],
-        });
+        .bindTooltip(
+          `${escapeHtml(p.name)}${p.label && p.label !== p.name ? ` · ${escapeHtml(p.label)}` : ''}`,
+          {
+            direction: 'top',
+            offset: [0, -6],
+          }
+        );
     });
 
     const bounds = L.latLngBounds(valid.map((p) => [p.lat, p.lon]));

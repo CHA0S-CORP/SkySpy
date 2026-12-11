@@ -27,18 +27,40 @@ const KIND_COLOR = {
   default: '--accent',
 };
 
-function popupHtml(p) {
-  const title = p.callsign || p.hex || p.label || 'Point';
+/**
+ * Popup content as DOM nodes (textContent only). Callsigns, labels and PIREP
+ * locations come from feeds / tool output and must never be parsed as HTML —
+ * Leaflet's string form of bindPopup assigns innerHTML.
+ * @returns {HTMLElement}
+ */
+export function popupContent(p) {
+  const root = document.createElement('div');
+  const title = document.createElement('b');
+  title.textContent = String(p.callsign || p.hex || p.label || 'Point');
+  root.appendChild(title);
+
   const bits = [];
   if (p.hex) bits.push(`hex ${p.hex}`);
   if (p.altitude != null) bits.push(`alt ${p.altitude}`);
-  if (p.distance_nm != null) bits.push(`${Number(p.distance_nm).toFixed(0)} nm`);
-  const link = p.hex
-    ? `<a href="#airframe?icao=${p.hex}">open detail</a>`
+  if (p.distance_nm != null && Number.isFinite(Number(p.distance_nm))) {
+    bits.push(`${Number(p.distance_nm).toFixed(0)} nm`);
+  }
+  root.appendChild(document.createElement('br'));
+  root.appendChild(document.createTextNode(bits.join(' · ')));
+
+  const href = p.hex
+    ? `#airframe?icao=${encodeURIComponent(String(p.hex))}`
     : p.callsign
-      ? `<a href="#airframe?call=${p.callsign}">open detail</a>`
-      : '';
-  return `<b>${title}</b><br>${bits.join(' · ')}${link ? `<br>${link}` : ''}`;
+      ? `#airframe?call=${encodeURIComponent(String(p.callsign).trim())}`
+      : null;
+  if (href) {
+    const link = document.createElement('a');
+    link.setAttribute('href', href);
+    link.textContent = 'open detail';
+    root.appendChild(document.createElement('br'));
+    root.appendChild(link);
+  }
+  return root;
 }
 
 export function AssistantMap({ spec }) {
@@ -87,7 +109,7 @@ export function AssistantMap({ spec }) {
             fillOpacity: 0.7,
             weight: 1.5,
           });
-      marker.bindPopup(popupHtml(p));
+      marker.bindPopup(popupContent(p));
       marker.addTo(group);
     }
     group.addTo(map);

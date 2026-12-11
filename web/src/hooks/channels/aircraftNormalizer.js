@@ -6,6 +6,21 @@
 // Emergency transponder codes: hijack, radio failure, general emergency
 const EMERGENCY_SQUAWKS = new Set(['7500', '7600', '7700']);
 
+// readsb/tar1090 use `type` for the message SOURCE (adsb_icao, mlat, mode_s,
+// adsc, other, unknown, ...), not the airframe. Several of those have no
+// underscore, so they must be excluded by name — otherwise an aircraft with no
+// type code is labelled "mlat"/"other".
+const SOURCE_TYPES = new Set(['mlat', 'adsc', 'other', 'unknown', 'modes', 'sbs', 'jaero']);
+const ICAO_TYPE_RE = /^[A-Z][A-Z0-9]{1,3}$/;
+
+/** `data.type` as an ICAO type designator, or null when it is a source tag. */
+function typeFromSourceField(value) {
+  if (typeof value !== 'string') return null;
+  const v = value.trim();
+  if (!v || v.includes('_') || SOURCE_TYPES.has(v.toLowerCase())) return null;
+  return ICAO_TYPE_RE.test(v.toUpperCase()) ? v : null;
+}
+
 /**
  * Normalize aircraft data to handle different API field names
  *
@@ -37,9 +52,8 @@ export function normalizeAircraft(data, { partial = false } = {}) {
     r: data.r || data.registration || data.tail || null,
     registration: data.r || data.registration || data.tail || null,
     // Aircraft type - handle multiple formats
-    t: data.t || data.aircraft_type || (data.type && !data.type.includes('_') ? data.type : null),
-    type:
-      data.t || data.aircraft_type || (data.type && !data.type.includes('_') ? data.type : null),
+    t: data.t || data.aircraft_type || typeFromSourceField(data.type),
+    type: data.t || data.aircraft_type || typeFromSourceField(data.type),
     aircraft_type: data.aircraft_type || data.t || null,
     // Database flags for aircraft characteristics (military, etc.)
     dbFlags: dbFlagsRaw ?? (partial ? null : 0),

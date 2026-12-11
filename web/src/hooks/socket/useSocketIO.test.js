@@ -83,6 +83,26 @@ describe('useSocketIO', () => {
       expect(io).not.toHaveBeenCalled();
     });
 
+    it('resets state and notifies onDisconnect when disabled after connecting', () => {
+      const onDisconnect = vi.fn();
+      const { result, rerender } = renderHook(
+        ({ enabled }) => useSocketIO({ enabled, onDisconnect }),
+        { initialProps: { enabled: true } }
+      );
+      act(() => {
+        mockSocket.connected = true;
+        connectHandler();
+      });
+      expect(result.current.isReady).toBe(true);
+
+      rerender({ enabled: false });
+
+      expect(mockSocket.disconnect).toHaveBeenCalled();
+      expect(result.current.connected).toBe(false);
+      expect(result.current.isReady).toBe(false);
+      expect(onDisconnect).toHaveBeenCalledTimes(1);
+    });
+
     it('should connect automatically when enabled', () => {
       renderHook(() =>
         useSocketIO({

@@ -153,6 +153,9 @@ export function useHeatMap({
   // In-memory position accumulator for live data
   const livePositionsRef = useRef([]);
   const lastFetchRef = useRef(null);
+  const lastFetchHoursRef = useRef(null);
+  const lastGenKeyRef = useRef(null);
+  const historicalPositionsRef = useRef([]);
 
   // Get hours from time period
   const getHours = useCallback(() => {
@@ -265,9 +268,28 @@ export function useHeatMap({
 
     const hours = getHours();
     const now = Date.now();
+    // Compared by value (not identity) so an un-memoized feederLocation can't loop
+    const genKey = `${gridSize}|${radarRange}|${feederLocation.lat}|${feederLocation.lon}`;
 
-    // Prevent rapid refetching
-    if (lastFetchRef.current && now - lastFetchRef.current < 30000) {
+    // Prevent rapid refetching — but a changed time period needs new data, and a
+    // changed grid size / radar range / feeder (new generateHeatMap) must still
+    // re-bin the positions we already have instead of leaving a stale grid.
+    if (
+      lastFetchRef.current &&
+      now - lastFetchRef.current < 30000 &&
+      lastFetchHoursRef.current === hours
+    ) {
+      if (lastGenKeyRef.current !== genKey) {
+        lastGenKeyRef.current = genKey;
+        const result = generateHeatMap([
+          ...historicalPositionsRef.current,
+          ...livePositionsRef.current,
+        ]);
+        if (result) {
+          setHeatMapData(result.grid);
+          setStats(result.stats);
+        }
+      }
       return;
     }
 
@@ -280,16 +302,16 @@ export function useHeatMap({
       // Load historical positions over REST. There is no WS 'history-positions'
       // request type — awaiting it rejected and (being unguarded) skipped this
       // fallback entirely, so the historical layer never loaded while WS was up.
-      if (apiBaseUrl) {
-        const response = await fetch(
-          `${apiBaseUrl}/api/v1/sightings?hours=${hours}&limit=10000&fields=lat,lon,timestamp`
-        );
+      // apiBaseUrl is normally '' (relative URL) — that is valid, don't gate on it.
+      const response = await fetch(
+        `${apiBaseUrl ?? ''}/api/v1/sightings?hours=${hours}&limit=10000&fields=lat,lon,timestamp`
+      );
 
-        if (response.ok) {
-          const data = await response.json();
-          positions = data?.results || data?.sightings || [];
-        }
+      if (response.ok) {
+        const data = await response.json();
+        positions = data?.results || data?.sightings || [];
       }
+      historicalPositionsRef.current = positions;
 
       // Combine with live accumulated positions
       const allPositions = [...positions, ...livePositionsRef.current];
@@ -301,6 +323,8 @@ export function useHeatMap({
       }
 
       lastFetchRef.current = now;
+      lastFetchHoursRef.current = hours;
+      lastGenKeyRef.current = genKey;
     } catch (err) {
       console.error('[HeatMap] Failed to fetch positions:', err);
       setError(err.message || 'Failed to load heat map data');

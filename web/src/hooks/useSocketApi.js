@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { withAuth } from '../lib/authHeader';
 
 /**
  * Default request timeout in milliseconds
@@ -73,11 +74,17 @@ export function useSocketApi(endpoint, interval = null, apiBase = '', options = 
       // Build full URL
       const url = endpoint.startsWith('http') ? endpoint : `${apiBaseRef.current}${endpoint}`;
 
+      // Bearer auth: with JWT_AUTH_COOKIE off (the default) the cookie carries
+      // nothing, so without the header a signed-in user is served as anonymous
+      // (e.g. their own alert rules go missing). Never leak the token to a
+      // foreign absolute URL.
+      const isAbsolute = endpoint.startsWith('http');
+      const ownOrigin = apiBaseRef.current || window.location.origin;
+      const jsonHeaders = { 'Content-Type': 'application/json' };
       const response = await fetch(url, {
         method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers:
+          !isAbsolute || endpoint.startsWith(ownOrigin) ? withAuth(jsonHeaders) : jsonHeaders,
         credentials: 'include',
         signal: controller.signal,
       });

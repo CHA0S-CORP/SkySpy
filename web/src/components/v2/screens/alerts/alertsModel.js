@@ -147,48 +147,99 @@ export const OP_OPTIONS = [
   { label: 'in list', op: 'regex' },
 ];
 
+function classItems(val) {
+  return String(val || '')
+    .split(',')
+    .map((x) => x.trim().toLowerCase())
+    .filter((x) => CLASS_VALUES.includes(x));
+}
+
+/**
+ * True for a builder row with nothing to match on. A blank value must never be
+ * sent: `contains ''` matches every aircraft and `^()$` / `eq ''` match none,
+ * so the rule would either fire on all traffic or be silently dead.
+ * Locked rows (stored conditions the builder can't edit) are never blank.
+ * @param {{field?: string, op?: string, val?: unknown, locked?: boolean}} cond
+ */
+export function isBlankCond(cond) {
+  if (!cond) return true;
+  if (cond.locked) return false;
+  if (cond.field === 'Aircraft Class') return classItems(cond.val).length === 0;
+  if (cond.op === 'in list') {
+    return (
+      String(cond.val ?? '')
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean).length === 0
+    );
+  }
+  return String(cond.val ?? '').trim() === '';
+}
+
+/** Rows that will actually be saved (blank rows dropped). */
+export function usableConds(conds) {
+  return (conds || []).filter((c) => !isBlankCond(c));
+}
+
 function toBackendCondition(cond) {
+  // A stored condition the builder can't represent is written back verbatim.
+  if (cond.locked && cond.raw) return cond.raw;
   const field = FIELD_OPTIONS.find((f) => f.label === cond.field) || FIELD_OPTIONS[0];
   // Aircraft Class is a multiselect: `val` is a comma list of class values that
   // compiles to an anchored `^(a|b|c)$` regex matched (case-insensitively) by
   // the backend against the computed class string.
   if (field.type === 'class') {
-    const items = String(cond.val || '')
-      .split(',')
-      .map((s) => s.trim().toLowerCase())
-      .filter((s) => CLASS_VALUES.includes(s));
-    return { type: 'class', operator: 'regex', value: `^(${items.join('|')})$` };
+    return { type: 'class', operator: 'regex', value: `^(${classItems(cond.val).join('|')})$` };
   }
   const op = OP_OPTIONS.find((o) => o.label === cond.op) || OP_OPTIONS[0];
   if (op.label === 'in list') {
     const items = String(cond.val || '')
       .split(',')
-      .map((s) => s.trim())
+      .map((x) => x.trim())
       .filter(Boolean)
       // escape regex metacharacters in user-entered list items
-      .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+      .map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
     return { type: field.type, operator: 'regex', value: `^(${items.join('|')})$` };
   }
-  return { type: field.type, operator: op.op, value: String(cond.val ?? '') };
+  return { type: field.type, operator: op.op, value: String(cond.val ?? '').trim() };
 }
 
 /**
  * Build the backend `conditions` JSON (logic/groups shape evaluated by
  * services/alerts.py::_evaluate_complex_conditions).
- * @param {Array<{field: string, op: string, val: string}>} conds
+ *
+ * Blank rows are dropped. When editing, `meta` (from ruleToForm) carries the
+ * stored top-level logic and each group's logic, and every row carries its
+ * group index `g`, so a multi-group / OR rule is written back with the same
+ * structure instead of being flattened into a single AND group.
+ *
+ * @param {Array<{field: string, op: string, val: string, g?: number, locked?: boolean, raw?: object}>} conds
+ * @param {{top?: object, groups?: object[]}|null} [meta]
  */
-export function buildConditionsPayload(conds) {
-  return {
-    logic: 'AND',
-    groups: [{ logic: 'AND', conditions: conds.map(toBackendCondition) }],
-  };
+export function buildConditionsPayload(conds, meta = null) {
+  const groupMeta = Array.isArray(meta?.groups) ? meta.groups : [];
+  const fallbackGroup = Math.max(groupMeta.length - 1, 0);
+  const buckets = new Map();
+  for (const c of usableConds(conds)) {
+    const g = Number.isInteger(c.g) && c.g >= 0 ? c.g : fallbackGroup;
+    if (!buckets.has(g)) buckets.set(g, []);
+    buckets.get(g).push(toBackendCondition(c));
+  }
+  const groups = [...buckets.keys()]
+    .sort((x, y) => x - y)
+    .map((g) => ({
+      ...(groupMeta[g] || {}),
+      logic: groupMeta[g]?.logic || 'AND',
+      conditions: buckets.get(g),
+    }));
+  return { ...(meta?.top || {}), logic: meta?.top?.logic || 'AND', groups };
 }
 
 /**
  * Build the full `alert-rule-create` params.
  * @param {{name: string, priority: string, conds: Array, cooldownSeconds: number,
  *   enabled: boolean, channelIds?: Array<number|string>, useGlobal?: boolean,
- *   webhookUrl?: string}} form
+ *   webhookUrl?: string, condMeta?: object|null}} form
  */
 export function buildRulePayload({
   name,
@@ -199,14 +250,18 @@ export function buildRulePayload({
   channelIds,
   useGlobal,
   webhookUrl,
+  condMeta = null,
 }) {
   const payload = {
     name: name.trim() || 'New Rule',
     description: summarizeConds(conds),
     enabled,
     priority,
-    conditions: buildConditionsPayload(conds),
-    cooldown_minutes: Math.max(1, Math.round((Number(cooldownSeconds) || 300) / 60)),
+    conditions: buildConditionsPayload(conds, condMeta),
+    cooldown_minutes: Math.max(
+      1,
+      Math.round((Number(cooldownSeconds) > 0 ? Number(cooldownSeconds) : 300) / 60)
+    ),
     use_global_notifications: useGlobal !== false,
   };
   if (Array.isArray(channelIds)) {
@@ -230,35 +285,52 @@ const FIELD_LABEL_BY_TYPE = FIELD_OPTIONS.reduce((m, f) => {
   return m;
 }, {});
 
-/** Reverse of toBackendCondition: one stored condition -> builder row. */
+const ANCHORED_LIST_RE = /^\^\((.*)\)\$$/;
+// An unescaped regex metacharacter left inside a list item means the stored
+// pattern is a real regex, not a list the builder produced.
+const hasBareMeta = (item) => /[.*+?^${}()|[\]\\]/.test(item.replace(/\\./g, ''));
+
+/** A stored condition shown read-only and saved back untouched. */
+function lockedRow(c) {
+  return {
+    locked: true,
+    raw: c,
+    field: String(c?.type ?? ''),
+    op: String(c?.operator ?? ''),
+    val: c?.value == null ? '' : String(c.value),
+  };
+}
+
+/**
+ * Reverse of toBackendCondition: one stored condition -> builder row.
+ *
+ * Only conditions the builder can reproduce EXACTLY become editable rows.
+ * Anything else (a type the builder has no field for, operators like
+ * le/ge/neq/startswith, a hand-written regex, a class pattern with unknown
+ * members) becomes a locked row — it used to be rewritten to
+ * "ICAO Hex" / "equals" / "contains", which silently changed what the rule
+ * matched the next time it was saved.
+ */
 function backendCondToForm(c) {
-  const field = FIELD_LABEL_BY_TYPE[c.type] || FIELD_OPTIONS[0].label;
-  // Aircraft Class regex -> multiselect comma list.
+  const field = FIELD_LABEL_BY_TYPE[c?.type];
+  if (!field) return lockedRow(c);
+  const value = String(c.value ?? '');
   if (c.type === 'class') {
-    const m = /^\^\((.*)\)\$$/.exec(String(c.value ?? ''));
-    const val = m
-      ? m[1]
-          .split('|')
-          .map((s) => s.trim().toLowerCase())
-          .filter((s) => CLASS_VALUES.includes(s))
-          .join(',')
-      : '';
-    return { field: 'Aircraft Class', op: 'is any of', val };
+    const m = c.operator === 'regex' ? ANCHORED_LIST_RE.exec(value) : null;
+    const parts = m ? m[1].split('|').map((x) => x.trim().toLowerCase()) : null;
+    if (!parts || !parts.every((x) => CLASS_VALUES.includes(x))) return lockedRow(c);
+    return { field: 'Aircraft Class', op: 'is any of', val: parts.join(',') };
   }
   if (c.operator === 'regex') {
     // "in list" compiles to an anchored ^(a|b|c)$ regex — unpack it back.
-    const m = /^\^\((.*)\)\$$/.exec(String(c.value ?? ''));
-    if (m) {
-      const val = m[1]
-        .split('|')
-        .map((s) => s.replace(/\\(.)/g, '$1')) // unescape regex metachars
-        .join(',');
-      return { field, op: 'in list', val };
-    }
-    // A raw regex we can't round-trip to a builder op — show it as contains.
-    return { field, op: 'contains', val: String(c.value ?? '') };
+    const m = ANCHORED_LIST_RE.exec(value);
+    const parts = m ? m[1].split('|') : null;
+    if (!parts || parts.some((x) => x === '' || hasBareMeta(x))) return lockedRow(c);
+    return { field, op: 'in list', val: parts.map((x) => x.replace(/\\(.)/g, '$1')).join(',') };
   }
-  return { field, op: OP_LABEL_BY_BACKEND[c.operator] || 'equals', val: String(c.value ?? '') };
+  const op = OP_LABEL_BY_BACKEND[c.operator];
+  if (!op) return lockedRow(c);
+  return { field, op, val: value };
 }
 
 /**
@@ -267,12 +339,24 @@ function backendCondToForm(c) {
  * @param {object} rule
  */
 export function ruleToForm(rule) {
-  const groups = rule?.conditions?.groups;
+  const stored = rule?.conditions;
+  const groups = stored?.groups;
   let conds = [];
+  // Structure to write back on save: top-level keys (logic) and each group's
+  // own keys (logic) minus the conditions, which the rows carry via `g`.
+  let condMeta = null;
   if (Array.isArray(groups)) {
-    for (const g of groups) {
-      for (const c of g.conditions || []) conds.push(backendCondToForm(c));
-    }
+    const { groups: _groups, ...top } = stored;
+    condMeta = {
+      top,
+      groups: groups.map((g) => {
+        const { conditions: _conditions, ...rest } = g || {};
+        return rest;
+      }),
+    };
+    groups.forEach((g, gi) => {
+      for (const c of g?.conditions || []) conds.push({ ...backendCondToForm(c), g: gi });
+    });
   }
   if (!conds.length && rule?.rule_type) {
     conds = [
@@ -290,6 +374,7 @@ export function ruleToForm(rule) {
     name: rule?.name || '',
     priority: rule?.priority || 'info',
     conds,
+    condMeta,
     cooldownSeconds: String(Math.max(1, rule?.cooldown_minutes ?? 5) * 60),
     enabled: rule?.enabled !== false,
     channelIds: Array.isArray(channels)
@@ -302,9 +387,8 @@ export function ruleToForm(rule) {
 
 /** Human/mono one-line condition summary (rule cards + descriptions). */
 export function summarizeConds(conds) {
-  return conds
-    .filter((c) => c.val !== '' && c.val != null)
-    .map((c) => `${c.field.toLowerCase()} ${c.op} ${c.val}`)
+  return usableConds(conds)
+    .map((c) => `${String(c.field).toLowerCase()} ${c.op} ${c.val}`)
     .join(' AND ');
 }
 
@@ -378,7 +462,9 @@ function evalCond(aircraft, cond) {
  * @param {Array<{field: string, op: string, val: string}>} conds
  */
 export function matchCount(aircraft, conds) {
-  const active = conds.filter((c) => c.val !== '' && c.val != null);
+  // Locked rows (stored conditions the builder can't evaluate) are left out of
+  // the live preview rather than guessed at.
+  const active = usableConds(conds).filter((c) => !c.locked);
   if (!active.length) return 0;
   return aircraft.filter((a) => active.every((c) => evalCond(a, c))).length;
 }

@@ -127,4 +127,54 @@ describe('messageProcessor', () => {
       expect(aircraft.DEF456.on_ground).toBe(false);
     });
   });
+
+  describe('partial delta for an aircraft the client does not hold', () => {
+    it('drops the stub and asks the caller to re-sync', () => {
+      const onUnknownPartial = vi.fn();
+      const options = { hasAircraft: (hex) => hex in aircraft, onUnknownPartial };
+
+      processAircraftUpdate(
+        { data: { type: 'delta', added: [], updated: [{ hex: 'abc123', gs: 120 }], removed: [] } },
+        setAircraft,
+        options
+      );
+      vi.advanceTimersByTime(100);
+
+      expect(aircraft.ABC123).toBeUndefined();
+      expect(onUnknownPartial).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps partials for known aircraft and for aircraft added in the same delta', () => {
+      const onUnknownPartial = vi.fn();
+      const options = { hasAircraft: (hex) => hex in aircraft, onUnknownPartial };
+      processAircraftSnapshot(
+        { data: { aircraft: [{ hex: 'aaa111', lat: 1, lon: 2, flight: 'KNOWN' }] } },
+        setAircraft,
+        setStats
+      );
+
+      processAircraftUpdate(
+        {
+          data: {
+            type: 'delta',
+            added: [{ hex: 'bbb222', lat: 3, lon: 4, flight: 'NEW' }],
+            updated: [
+              { hex: 'aaa111', gs: 200 },
+              { hex: 'bbb222', gs: 90 },
+            ],
+            removed: [],
+          },
+        },
+        setAircraft,
+        options
+      );
+      vi.advanceTimersByTime(100);
+
+      expect(aircraft.AAA111.gs).toBe(200);
+      expect(aircraft.AAA111.flight).toBe('KNOWN');
+      expect(aircraft.BBB222.gs).toBe(90);
+      expect(aircraft.BBB222.flight).toBe('NEW');
+      expect(onUnknownPartial).not.toHaveBeenCalled();
+    });
+  });
 });

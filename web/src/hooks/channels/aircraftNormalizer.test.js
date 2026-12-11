@@ -52,3 +52,22 @@ describe('aircraftNormalizer turbulence fields', () => {
     expect(out.turbulenceLevel).toBeNull();
   });
 });
+
+describe('aircraftNormalizer type fallback', () => {
+  it('never treats a readsb source tag as the aircraft type', () => {
+    for (const src of ['adsb_icao', 'mlat', 'adsc', 'other', 'unknown', 'mode_s']) {
+      const out = normalizeAircraft({ hex: 'a1b2c3', type: src });
+      expect(out.t).toBeNull();
+      expect(out.type).toBeNull();
+    }
+  });
+
+  it('still accepts an ICAO designator in `type` and prefers `t`', () => {
+    expect(normalizeAircraft({ hex: 'a1b2c3', type: 'B738' }).t).toBe('B738');
+    expect(normalizeAircraft({ hex: 'a1b2c3', t: 'A320', type: 'mlat' }).type).toBe('A320');
+  });
+
+  it('tolerates a non-string type', () => {
+    expect(normalizeAircraft({ hex: 'a1b2c3', type: 7 }).t).toBeNull();
+  });
+});

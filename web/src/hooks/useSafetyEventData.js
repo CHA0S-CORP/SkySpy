@@ -59,14 +59,30 @@ export function useSafetyEventData({ eventId, apiBase, wsRequest, wsConnected })
         setAcknowledged(eventData.acknowledged || eventData.resolved || false);
 
         // Fetch track data for involved aircraft
-        const icaos = [eventData.icao, eventData.icao_hex, eventData.icao_2].filter(Boolean);
+        const icaos = [
+          ...new Set(
+            [eventData.icao, eventData.icao_hex, eventData.icao_2, eventData.icao_hex_2].filter(
+              Boolean
+            )
+          ),
+        ];
+        // The sightings window is relative to now, so it has to reach back to
+        // the event itself (plus an hour of lead-in) or older events get no track.
+        const eventMs = Date.parse(eventData.timestamp || eventData.created_at || '');
+        const trackHours = Number.isFinite(eventMs)
+          ? Math.min(720, Math.max(2, Math.ceil((Date.now() - eventMs) / 3600000) + 1))
+          : 2;
         for (const icao of icaos) {
           // Check if request is still current before each fetch
           if (currentRequestId !== requestCounterRef.current) {
             return; // Stale request, stop fetching
           }
           try {
-            const result = await wsRequest('sightings', { icao_hex: icao, hours: 2, limit: 500 });
+            const result = await wsRequest('sightings', {
+              icao_hex: icao,
+              hours: trackHours,
+              limit: 500,
+            });
             // Check if still current after fetch
             if (currentRequestId !== requestCounterRef.current) {
               return; // Stale request, discard results

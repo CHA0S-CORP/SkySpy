@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { aircraftArrowIcon, cssColor } from '../../../../utils/mapMarkerIcon';
+import { escapeHtml } from '../../../../lib/sanitize';
 
 const CARTO_DARK = 'https://{s}.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}{r}.png';
 const CARTO_ATTR = '© OpenStreetMap contributors © CARTO';
@@ -67,7 +68,10 @@ export function PirepMap({
       zIndexOffset: 1000,
     })
       .addTo(base)
-      .bindTooltip(`PIREP · ${station || 'position'}`, { direction: 'top', offset: [0, -8] });
+      .bindTooltip(`PIREP · ${escapeHtml(station || 'position')}`, {
+        direction: 'top',
+        offset: [0, -8],
+      });
 
     map.fitBounds(L.latLng(lat, lon).toBounds(radiusNm * NM_TO_M * 2), { maxZoom: 9 });
 
@@ -101,9 +105,9 @@ export function PirepMap({
       })
         .addTo(group)
         .bindTooltip(
-          `${a.flight || a.hex?.toUpperCase() || 'unknown'} · ${
+          `${escapeHtml(a.flight || a.hex?.toUpperCase() || 'unknown')} · ${
             a.alt != null ? `${Number(a.alt).toLocaleString()} ft` : '—'
-          } · ${a.nm != null ? `${a.nm.toFixed(0)} nm` : ''}`,
+          } · ${a.nm != null && Number.isFinite(Number(a.nm)) ? `${Number(a.nm).toFixed(0)} nm` : ''}`,
           { direction: 'top', offset: [0, -6] }
         )
         .on('click', () => a.hex && onSelectAircraft?.(a.hex.toLowerCase()));

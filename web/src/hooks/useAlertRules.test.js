@@ -715,14 +715,8 @@ describe('useAlertRules', () => {
   });
 
   describe('real-time alerts', () => {
-    it('should setup alert event listeners when connected', () => {
-      useSocketIO.mockReturnValue({
-        connected: true,
-        on: mockOnAlertEvent,
-        emit: vi.fn(),
-      });
-
-      renderHook(() =>
+    it('collects alerts re-dispatched by the app socket without opening its own', () => {
+      const { result } = renderHook(() =>
         useAlertRules({
           apiBase: 'http://localhost:8000',
           wsRequest: mockWsRequest,
@@ -731,8 +725,111 @@ describe('useAlertRules', () => {
         })
       );
 
-      expect(mockOnAlertEvent).toHaveBeenCalledWith('alert:triggered', expect.any(Function));
-      expect(mockOnAlertEvent).toHaveBeenCalledWith('alert:snapshot', expect.any(Function));
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent('skyspy:alert:triggered', { detail: { id: 7, rule_name: 'Low' } })
+        );
+      });
+
+      expect(result.current.realtimeAlerts[0]).toEqual({ id: 7, rule_name: 'Low' });
+      expect(useSocketIO).not.toHaveBeenCalled();
+    });
+
+    it('seeds from the alert-snapshot request on the shared socket', async () => {
+      mockWsRequest.mockImplementation((type) =>
+        Promise.resolve(type === 'alert-snapshot' ? { alerts: [{ id: 1 }, { id: 2 }] } : {})
+      );
+
+      const { result } = renderHook(() =>
+        useAlertRules({
+          apiBase: 'http://localhost:8000',
+          wsRequest: mockWsRequest,
+          wsConnected: true,
+          onToast: mockOnToast,
+        })
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(mockWsRequest).toHaveBeenCalledWith('alert-snapshot', {});
+      expect(result.current.realtimeAlerts.map((a) => a.id)).toEqual([1, 2]);
+    });
+  });
+
+  describe('pending delete is flushed, never dropped', () => {
+    const rules = [
+      { id: 1, name: 'Rule A', priority: 'info', enabled: true },
+      { id: 2, name: 'Rule B', priority: 'info', enabled: true },
+    ];
+    const deleteCalls = () =>
+      mockWsRequest.mock.calls.filter(([type]) => type === 'alert-rule-delete');
+
+    beforeEach(() => {
+      useSocketApi.mockReturnValue({ data: { rules }, refetch: mockRefetch });
+    });
+
+    it('commits the first delete when a second one starts inside the undo window', async () => {
+      const { result } = renderHook(() =>
+        useAlertRules({
+          apiBase: 'http://localhost:8000',
+          wsRequest: mockWsRequest,
+          wsConnected: true,
+          onToast: mockOnToast,
+        })
+      );
+
+      await act(async () => {
+        await result.current.handleDelete(rules[0]);
+      });
+      expect(deleteCalls()).toHaveLength(0);
+
+      await act(async () => {
+        await result.current.handleDelete(rules[1]);
+      });
+
+      expect(deleteCalls()).toEqual([['alert-rule-delete', { id: 1 }]]);
+      expect(result.current.pendingDelete.rule.id).toBe(2);
+    });
+
+    it('commits the pending delete on unmount', async () => {
+      const { result, unmount } = renderHook(() =>
+        useAlertRules({
+          apiBase: 'http://localhost:8000',
+          wsRequest: mockWsRequest,
+          wsConnected: true,
+          onToast: mockOnToast,
+        })
+      );
+
+      await act(async () => {
+        await result.current.handleDelete(rules[0]);
+      });
+      unmount();
+
+      expect(deleteCalls()).toEqual([['alert-rule-delete', { id: 1 }]]);
+    });
+
+    it('does not delete after undo', async () => {
+      const { result, unmount } = renderHook(() =>
+        useAlertRules({
+          apiBase: 'http://localhost:8000',
+          wsRequest: mockWsRequest,
+          wsConnected: true,
+          onToast: mockOnToast,
+        })
+      );
+
+      await act(async () => {
+        await result.current.handleDelete(rules[0]);
+      });
+      act(() => {
+        result.current.handleUndoDelete();
+      });
+      unmount();
+
+      expect(deleteCalls()).toHaveLength(0);
     });
   });
 

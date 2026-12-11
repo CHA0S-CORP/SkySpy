@@ -4,6 +4,8 @@ import 'leaflet/dist/leaflet.css';
 import { aircraftArrowIcon, cssColor } from '../../../../utils/mapMarkerIcon';
 import { parseAdvisoryCoords, getTurbulenceSeverity } from '../../../../hooks/useTurbulenceOverlay';
 import { getFlightCategory, FLIGHT_CATEGORIES } from '../../../../utils/metarUtils';
+import { escapeHtml } from '../../../../lib/sanitize';
+import { normalizePirep, pirepTurbulenceRank } from './normalizePirep';
 
 const CARTO_DARK = 'https://{s}.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}{r}.png';
 const CARTO_ATTR = '© OpenStreetMap contributors © CARTO';
@@ -122,20 +124,19 @@ export function WeatherMap({
         fillColor: color,
         fillOpacity: 0.85,
       })
-        .bindTooltip(`${m.icaoId || m.stationId || '—'} · ${cat}`, { direction: 'top' })
+        .bindTooltip(`${escapeHtml(m.icaoId || m.stationId || '—')} · ${escapeHtml(cat)}`, {
+          direction: 'top',
+        })
         .addTo(group);
       bounds.push([lat, lon]);
     });
 
     // 3. PIREPs (severity circles).
-    pireps.forEach((p) => {
+    pireps.map(normalizePirep).forEach((p) => {
       const lat = p.lat ?? p.latitude;
       const lon = p.lon ?? p.longitude;
       if (typeof lat !== 'number' || typeof lon !== 'number') return;
-      const info = p.turbType
-        ? { LGT: 1, 'LGT-MOD': 2, MOD: 3, 'MOD-SEV': 4, SEV: 5, EXTRM: 6 }
-        : {};
-      const level = info[(p.turbType || '').toUpperCase()] || 0;
+      const level = pirepTurbulenceRank(p);
       const color = PIREP_COLOR(level);
       L.circleMarker([lat, lon], {
         radius: 4.5,
@@ -144,9 +145,13 @@ export function WeatherMap({
         fillColor: color,
         fillOpacity: 0.35,
       })
-        .bindTooltip(`PIREP ${p.location || ''} ${p.turbType ? `· TURB ${p.turbType}` : ''}`, {
-          direction: 'top',
-        })
+        .bindTooltip(
+          // Leaflet parses tooltip strings as HTML; these are third-party values.
+          `PIREP ${escapeHtml(p.location || '')} ${p.turbulence ? `· TURB ${escapeHtml(p.turbulence)}` : ''}`,
+          {
+            direction: 'top',
+          }
+        )
         .addTo(group);
       bounds.push([lat, lon]);
     });
@@ -162,7 +167,7 @@ export function WeatherMap({
         icon: aircraftArrowIcon({ track: ac.track || 0, color, size: 22 }),
         zIndexOffset: 500,
       }).bindTooltip(
-        `${(ac.flight || '').trim() || ac.hex} · ${ac.turbulenceLevel} (${ac.turbulenceRisk ?? '?'})`,
+        `${escapeHtml((ac.flight || '').trim() || ac.hex)} · ${escapeHtml(ac.turbulenceLevel)} (${escapeHtml(ac.turbulenceRisk ?? '?')})`,
         { direction: 'top' }
       );
       if (onSelectRef.current) marker.on('click', () => onSelectRef.current(ac.hex));

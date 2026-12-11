@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { withAuth } from '../lib/authHeader';
 
 /**
  * Parse Django REST Framework error responses.
@@ -61,8 +62,9 @@ const safeJson = async (res) => {
 /**
  * Basic HTTP polling hook for Django REST Framework APIs.
  *
- * @param {string} endpoint - The API endpoint (e.g., '/api/v1/aircraft')
- * @param {number|null} interval - Polling interval in ms (null = no polling)
+ * @param {string|null} endpoint - The API endpoint (e.g., '/api/v1/aircraft');
+ *   null/'' disables the hook (no request at all)
+ * @param {number|null} interval - Polling interval in ms (null = one fetch, no polling)
  * @param {string} apiBase - API base URL (defaults to relative)
  * @returns {Object} { data, loading, error, refetch }
  */
@@ -90,7 +92,9 @@ export function useApi(endpoint, interval = null, apiBase = '') {
     async (signal, requestId) => {
       try {
         const baseUrl = apiBase || '';
-        const res = await fetch(`${baseUrl}${endpoint}`, { signal });
+        // Bearer auth: with JWT_AUTH_COOKIE off (the default) the header is the
+        // only credential, so omitting it 401s a signed-in user.
+        const res = await fetch(`${baseUrl}${endpoint}`, { signal, headers: withAuth() });
         const { ok, data: json, status } = await safeJson(res);
 
         if (!ok) {
@@ -119,6 +123,13 @@ export function useApi(endpoint, interval = null, apiBase = '') {
   );
 
   useEffect(() => {
+    // A null/empty endpoint disables the hook entirely (no initial fetch).
+    if (!endpoint) {
+      if (inFlightAbortRef.current) inFlightAbortRef.current.abort();
+      requestIdRef.current += 1;
+      setLoading(false);
+      return undefined;
+    }
     const { signal, requestId } = startRequest();
     fetchData(signal, requestId);
 
@@ -135,14 +146,15 @@ export function useApi(endpoint, interval = null, apiBase = '') {
       if (inFlightAbortRef.current) inFlightAbortRef.current.abort();
       if (intervalId) clearInterval(intervalId);
     };
-  }, [fetchData, interval, startRequest]);
+  }, [endpoint, fetchData, interval, startRequest]);
 
   const refetch = useCallback(() => {
+    if (!endpoint) return;
     // Supersede any in-flight request (effect or prior refetch)
     const { signal, requestId } = startRequest();
     setLoading(true);
     fetchData(signal, requestId);
-  }, [fetchData, startRequest]);
+  }, [endpoint, fetchData, startRequest]);
 
   return { data, loading, error, refetch };
 }

@@ -8,6 +8,7 @@ import {
   PRIORITY_CONFIG,
   TEMPLATES,
   buildRulePayload,
+  isBlankCond,
   matchCount,
   ruleToForm,
 } from './alertsModel';
@@ -23,8 +24,8 @@ const EMPTY_COND = { field: 'ICAO Hex', op: 'equals', val: '' };
  * @param {object} props
  * @param {boolean} props.open
  * @param {(open: boolean) => void} props.onOpenChange
- * @param {(payload: object) => Promise<void>} props.onCreate - receives alert-rule-create params
- * @param {(payload: object) => Promise<void>} [props.onUpdate] - receives alert-rule-update params (with id)
+ * @param {(payload: object) => Promise<boolean|void>} props.onCreate - receives alert-rule-create params; resolve false to keep the modal open
+ * @param {(payload: object) => Promise<boolean|void>} [props.onUpdate] - receives alert-rule-update params (with id); resolve false to keep the modal open
  * @param {object|null} [props.rule] - existing rule to edit (null = create)
  * @param {object[]} props.aircraft - live aircraft for the match preview
  */
@@ -38,6 +39,9 @@ export function CreateRuleModal({ open, onOpenChange, onCreate, onUpdate, rule, 
   const [channelIds, setChannelIds] = useState([]);
   const [webhookUrl, setWebhookUrl] = useState('');
   const [saving, setSaving] = useState(false);
+  // Stored group/logic structure of the rule being edited (null when creating).
+  const [condMeta, setCondMeta] = useState(null);
+  const [formError, setFormError] = useState('');
 
   const { data: channels = [] } = useNotificationChannels();
   const isEdit = !!rule;
@@ -50,6 +54,8 @@ export function CreateRuleModal({ open, onOpenChange, onCreate, onUpdate, rule, 
       setName(f.name);
       setPriority(f.priority);
       setConds(f.conds);
+      setCondMeta(f.condMeta);
+      setFormError('');
       setCooldown(f.cooldownSeconds);
       setEnabled(f.enabled);
       setChannelIds(f.channelIds);
@@ -69,6 +75,9 @@ export function CreateRuleModal({ open, onOpenChange, onCreate, onUpdate, rule, 
     setName(t.pre.name);
     setPriority(t.pre.pri);
     setConds([{ field: t.pre.field, op: t.pre.op, val: t.pre.val }]);
+    // A template replaces the whole condition set, including stored structure.
+    setCondMeta(null);
+    setFormError('');
   };
 
   const setCond = (i, patch) =>
@@ -107,6 +116,8 @@ export function CreateRuleModal({ open, onOpenChange, onCreate, onUpdate, rule, 
     setName('');
     setPriority('info');
     setConds([EMPTY_COND]);
+    setCondMeta(null);
+    setFormError('');
     setCooldown('300');
     setEnabled(true);
     setUseGlobal(true);
@@ -115,6 +126,17 @@ export function CreateRuleModal({ open, onOpenChange, onCreate, onUpdate, rule, 
   };
 
   const save = async () => {
+    // A blank condition must not reach the server: `contains ''` matches every
+    // aircraft and an empty list / equals '' can never match.
+    if (conds.some(isBlankCond)) {
+      setFormError(
+        conds.every(isBlankCond)
+          ? 'Add at least one condition with a value.'
+          : 'Every condition needs a value — fill it in or remove the empty row.'
+      );
+      return;
+    }
+    setFormError('');
     setSaving(true);
     try {
       const payload = buildRulePayload({
@@ -126,14 +148,19 @@ export function CreateRuleModal({ open, onOpenChange, onCreate, onUpdate, rule, 
         channelIds,
         useGlobal,
         webhookUrl,
+        condMeta,
       });
-      if (isEdit) {
-        await onUpdate({ id: rule.id, ...payload });
-      } else {
-        await onCreate(payload);
+      // The handlers resolve to false when the save did not happen (offline,
+      // server rejection). Keep the form open with its contents in that case.
+      const ok = isEdit ? await onUpdate({ id: rule.id, ...payload }) : await onCreate(payload);
+      if (ok === false) {
+        setFormError('The rule was not saved. Check the connection and try again.');
+        return;
       }
       reset();
       onOpenChange(false);
+    } catch {
+      setFormError('The rule was not saved. Check the connection and try again.');
     } finally {
       setSaving(false);
     }
@@ -204,8 +231,42 @@ export function CreateRuleModal({ open, onOpenChange, onCreate, onUpdate, rule, 
 
         <div className="v2-alerts__section-title">Conditions *</div>
         <div className="v2-alerts__conds">
-          <div className="v2-alerts__conds-group">GROUP 1</div>
           {conds.map((c, i) => {
+            const groupIdx = Number.isInteger(c.g) ? c.g : null;
+            const prevIdx = i > 0 && Number.isInteger(conds[i - 1].g) ? conds[i - 1].g : null;
+            const showGroupHead = i === 0 || groupIdx !== prevIdx;
+            const groupHead = showGroupHead ? (
+              <div className="v2-alerts__conds-group">
+                {i > 0 ? `${condMeta?.top?.logic || 'AND'} · ` : ''}GROUP {(groupIdx ?? 0) + 1}
+                {condMeta?.groups?.[groupIdx ?? 0]?.logic === 'OR' ? ' (ANY OF)' : ''}
+              </div>
+            ) : null;
+            if (c.locked) {
+              // Stored condition the builder can't edit: shown as-is and saved
+              // back untouched (it can still be removed).
+              return (
+                <React.Fragment key={i}>
+                  {groupHead}
+                  <div className="v2-alerts__cond-row" data-testid="locked-cond">
+                    <span
+                      className="v2-mono"
+                      style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}
+                      title="Advanced condition — kept unchanged when you save"
+                    >
+                      {c.field} {c.op} {c.val}
+                    </span>
+                    <button
+                      type="button"
+                      className="v2-iconbtn"
+                      onClick={() => removeCond(i)}
+                      aria-label="Remove condition"
+                    >
+                      <Icon name="x" size={15} strokeWidth={1.9} />
+                    </button>
+                  </div>
+                </React.Fragment>
+              );
+            }
             const isClass = c.field === 'Aircraft Class';
             const selectedClasses = isClass
               ? new Set(
@@ -216,80 +277,88 @@ export function CreateRuleModal({ open, onOpenChange, onCreate, onUpdate, rule, 
                 )
               : null;
             return (
-              <div key={i} className="v2-alerts__cond-row">
-                <select
-                  className="v2-select"
-                  value={c.field}
-                  onChange={(e) => changeField(i, e.target.value)}
-                  aria-label="Condition field"
-                >
-                  {FIELD_OPTIONS.map((f) => (
-                    <option key={f.label} value={f.label}>
-                      {f.label}
-                    </option>
-                  ))}
-                </select>
-                {isClass ? (
-                  <div
-                    className="v2-alerts__target-chips v2-alerts__cond-classes"
-                    role="group"
-                    aria-label="Aircraft classes"
+              <React.Fragment key={i}>
+                {groupHead}
+                <div className="v2-alerts__cond-row">
+                  <select
+                    className="v2-select"
+                    value={c.field}
+                    onChange={(e) => changeField(i, e.target.value)}
+                    aria-label="Condition field"
                   >
-                    {CLASS_OPTIONS.map((opt) => {
-                      const on = selectedClasses.has(opt.value);
-                      return (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          className={`v2-alerts__target-chip ${on ? 'v2-alerts__target-chip--on' : ''}`}
-                          onClick={() => toggleClassVal(i, opt.value)}
-                          aria-pressed={on}
-                        >
-                          <Icon name={on ? 'check' : 'plane'} size={13} strokeWidth={2} />
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <>
-                    <select
-                      className="v2-select v2-alerts__cond-op"
-                      value={c.op}
-                      onChange={(e) => setCond(i, { op: e.target.value })}
-                      aria-label="Condition operator"
+                    {FIELD_OPTIONS.map((f) => (
+                      <option key={f.label} value={f.label}>
+                        {f.label}
+                      </option>
+                    ))}
+                  </select>
+                  {isClass ? (
+                    <div
+                      className="v2-alerts__target-chips v2-alerts__cond-classes"
+                      role="group"
+                      aria-label="Aircraft classes"
                     >
-                      {OP_OPTIONS.map((o) => (
-                        <option key={o.label} value={o.label}>
-                          {o.label}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      className="v2-input v2-alerts__cond-val"
-                      value={c.val}
-                      onChange={(e) => setCond(i, { val: e.target.value })}
-                      placeholder="e.g., A12345"
-                      aria-label="Condition value"
-                    />
-                  </>
-                )}
-                <button
-                  type="button"
-                  className="v2-iconbtn"
-                  onClick={() => removeCond(i)}
-                  aria-label="Remove condition"
-                >
-                  <Icon name="x" size={15} strokeWidth={1.9} />
-                </button>
-              </div>
+                      {CLASS_OPTIONS.map((opt) => {
+                        const on = selectedClasses.has(opt.value);
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            className={`v2-alerts__target-chip ${on ? 'v2-alerts__target-chip--on' : ''}`}
+                            onClick={() => toggleClassVal(i, opt.value)}
+                            aria-pressed={on}
+                          >
+                            <Icon name={on ? 'check' : 'plane'} size={13} strokeWidth={2} />
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <>
+                      <select
+                        className="v2-select v2-alerts__cond-op"
+                        value={c.op}
+                        onChange={(e) => setCond(i, { op: e.target.value })}
+                        aria-label="Condition operator"
+                      >
+                        {OP_OPTIONS.map((o) => (
+                          <option key={o.label} value={o.label}>
+                            {o.label}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        className="v2-input v2-alerts__cond-val"
+                        value={c.val}
+                        onChange={(e) => setCond(i, { val: e.target.value })}
+                        placeholder="e.g., A12345"
+                        aria-label="Condition value"
+                      />
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="v2-iconbtn"
+                    onClick={() => removeCond(i)}
+                    aria-label="Remove condition"
+                  >
+                    <Icon name="x" size={15} strokeWidth={1.9} />
+                  </button>
+                </div>
+              </React.Fragment>
             );
           })}
           <button
             type="button"
             className="v2-alerts__add-cond"
             onClick={() =>
-              setConds((prev) => [...prev, { field: 'Callsign', op: 'contains', val: '' }])
+              setConds((prev) => {
+                // New rows join the last row's group so stored groups survive.
+                const lastG = prev[prev.length - 1]?.g;
+                const row = { field: 'Callsign', op: 'contains', val: '' };
+                return [...prev, Number.isInteger(lastG) ? { ...row, g: lastG } : row];
+              })
             }
           >
             <Icon name="plus" size={14} strokeWidth={2} />
@@ -368,6 +437,12 @@ export function CreateRuleModal({ open, onOpenChange, onCreate, onUpdate, rule, 
             label="Use global notification channels"
           />
         </div>
+
+        {formError && (
+          <div className="v2-alerts__hint" role="alert" style={{ color: 'var(--danger)' }}>
+            {formError}
+          </div>
+        )}
 
         <div className="v2-alerts__modal-actions">
           <button

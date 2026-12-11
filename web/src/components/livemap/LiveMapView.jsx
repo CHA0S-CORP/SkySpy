@@ -21,6 +21,7 @@ import {
   loadOverlays,
   makeFilterFn,
   makeRadarMatchFn,
+  normalizeBbox,
   overlaysActiveCount,
   saveFilters,
   saveOverlays,
@@ -28,6 +29,15 @@ import {
 } from './mapState';
 
 const NEXRAD_WMS = 'https://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0q.cgi';
+// NEXRAD composites update every ~5 min; re-request tiles so an open map doesn't
+// keep showing the radar picture from when the layer was first enabled.
+const NEXRAD_REFRESH_MS = 5 * 60 * 1000;
+// Re-request server clusters this often while zoomed out (aircraft move).
+const CLUSTER_REFRESH_MS = 4000;
+// How long a fit-to-filter command waits for its first matching aircraft.
+const FIT_WAIT_MS = 30000;
+// Unresolved safety events stop highlighting an aircraft after this long.
+const SAFETY_ACTIVE_MS = 15 * 60 * 1000;
 
 /**
  * v2 Live Map (design SkySpy.dc.html): Leaflet slippy map with the design's
@@ -91,7 +101,12 @@ export function LiveMapView({
   const [moveTick, setMoveTick] = useState(0);
   const { config: authConfig } = useAuth();
   const clusterThreshold = authConfig?.mapClusterZoomThreshold ?? 8;
-  const clusterMode = zoom < clusterThreshold;
+  // Read via ref in the once-built canvas-layer callbacks (auth config can load
+  // after the layer is created).
+  const clusterThresholdRef = useRef(clusterThreshold);
+  clusterThresholdRef.current = clusterThreshold;
+  // Bumped on an interval while clustered so bubbles follow the moving traffic.
+  const [clusterTick, setClusterTick] = useState(0);
   const [coords, setCoords] = useState(null); // {lat, lon, dist, brg}
   const [hoverTip, setHoverTip] = useState(null); // {kind:'pirep'|'notam', data, x, y}
   const [selectedWildfire, setSelectedWildfire] = useState(null); // Watch Duty fire marker
@@ -134,6 +149,11 @@ export function LiveMapView({
     return null;
   }, [radarCommand, hashParams?.rf, hashParams?.filter]);
 
+  // Server clusters are computed over ALL live traffic, so they can't honour the
+  // client-side traffic / assistant filters — render filtered darts instead of
+  // bubbles whenever a filter is narrowing the picture.
+  const clusterMode = zoom < clusterThreshold && !filtersActive(filters) && !activeFilter;
+
   const filterFn = useMemo(() => {
     const base = makeFilterFn(filters);
     const radar = makeRadarMatchFn(activeFilter?.match, feeder);
@@ -149,14 +169,24 @@ export function LiveMapView({
   // Only highlight *active* events: the 24h snapshot includes long-finished
   // events, and resolved ones are flagged (not removed) by the socket layer —
   // without this filter an aircraft stays permanently marked on the map.
+  // The cutoff is time-based, so re-evaluate on a slow tick too — otherwise an
+  // unresolved event stays highlighted until the next safety event arrives.
+  const [safetyClock, setSafetyClock] = useState(0);
+  const hasSafetyEvents = (safetyEvents || []).length > 0;
+  useEffect(() => {
+    if (!hasSafetyEvents) return undefined;
+    const id = setInterval(() => setSafetyClock((t) => t + 1), 30000);
+    return () => clearInterval(id);
+  }, [hasSafetyEvents]);
   const activeSafetyEvents = useMemo(() => {
-    const cutoff = Date.now() - 15 * 60 * 1000;
+    const cutoff = Date.now() - SAFETY_ACTIVE_MS;
     return (safetyEvents || []).filter((e) => {
       if (e.resolved) return false;
       const t = Date.parse(e.timestamp || e.created_at || '');
       return Number.isFinite(t) ? t >= cutoff : true;
     });
-  }, [safetyEvents]);
+    // safetyClock is a re-evaluation trigger only.
+  }, [safetyEvents, safetyClock]);
   // Two-aircraft events (proximity/TCAS) carry a second hex - highlight both
   const safetyHexes = useMemo(
     () =>
@@ -239,7 +269,7 @@ export function LiveMapView({
               [s, w],
               [n, e],
             ],
-            { maxZoom: clusterThreshold + 2, padding: [40, 40] }
+            { maxZoom: clusterThresholdRef.current + 2, padding: [40, 40] }
           );
         }
       },
@@ -313,15 +343,14 @@ export function LiveMapView({
     const timer = setTimeout(() => {
       const b = mapRef.current?.getBounds?.();
       if (!b) return;
-      const bbox = {
-        north: b.getNorth(),
-        south: b.getSouth(),
-        east: b.getEast(),
-        west: b.getWest(),
-      };
+      const bbox = normalizeBbox(b);
       wsRequest('aircraft-clusters', { zoom, bbox })
         .then((res) => {
-          if (!cancelled) setClusters(res?.clustered ? res.clusters || [] : null);
+          if (cancelled) return;
+          // An empty cluster list (no rows / server-side query failure) falls
+          // back to the dart stream rather than blanking the map.
+          const list = res?.clustered && Array.isArray(res.clusters) ? res.clusters : null;
+          setClusters(list && list.length ? list : null);
         })
         .catch(() => {
           if (!cancelled) setClusters(null);
@@ -331,11 +360,20 @@ export function LiveMapView({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [clusterMode, zoom, moveTick, wsRequest, mapRef]);
+  }, [clusterMode, zoom, moveTick, clusterTick, wsRequest, mapRef]);
+
+  // Clusters are a point-in-time server answer: re-request periodically while
+  // clustered so bubbles/counts track aircraft that move, appear and leave.
+  useEffect(() => {
+    if (!clusterMode) return undefined;
+    const id = setInterval(() => setClusterTick((t) => t + 1), CLUSTER_REFRESH_MS);
+    return () => clearInterval(id);
+  }, [clusterMode]);
 
   // When the assistant applies/changes a radar filter, move the view to it:
   // explicit center/zoom, or fit to the matched aircraft (view === 'fit').
   const appliedViewRef = useRef(null);
+  const pendingViewRef = useRef(null);
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !activeFilter) {
@@ -345,10 +383,10 @@ export function LiveMapView({
     // Only reposition once per distinct command (not on every aircraft tick).
     const key = JSON.stringify({ m: activeFilter.match, v: activeFilter.view });
     if (appliedViewRef.current === key) return;
-    appliedViewRef.current = key;
 
     const view = activeFilter.view;
     if (view && typeof view === 'object' && Array.isArray(view.center)) {
+      appliedViewRef.current = key;
       map.setView(view.center, view.zoom || map.getZoom());
       return;
     }
@@ -357,12 +395,24 @@ export function LiveMapView({
     const pts = (annotated || [])
       .filter((a) => typeof a.lat === 'number' && typeof a.lon === 'number' && (!match || match(a)))
       .map((a) => [a.lat, a.lon]);
+    // Nothing matched yet (deep link opened before the aircraft stream loaded):
+    // leave the command un-applied so the fit happens once targets arrive.
+    // Only wait a bounded time, so a filter that first matches much later doesn't
+    // yank a view the operator has since moved.
+    if (pts.length === 0) {
+      if (pendingViewRef.current?.key !== key) pendingViewRef.current = { key, t: Date.now() };
+      else if (Date.now() - pendingViewRef.current.t > FIT_WAIT_MS) appliedViewRef.current = key;
+      return;
+    }
+    appliedViewRef.current = key;
     if (pts.length === 1) {
       map.setView(pts[0], Math.max(map.getZoom(), 11));
-    } else if (pts.length > 1) {
+    } else {
       map.fitBounds(L.latLngBounds(pts), { padding: [40, 40], maxZoom: 12 });
     }
-  }, [activeFilter, mapRef]);
+    // `annotated` re-runs this until the fit is applied; the key guard above
+    // makes it a cheap no-op afterwards.
+  }, [activeFilter, mapRef, annotated]);
 
   // push overlay flags + data + display prefs to the canvas layer
   useEffect(() => {
@@ -430,7 +480,13 @@ export function LiveMapView({
       map.removeLayer(radarLayerRef.current);
       radarLayerRef.current = null;
     }
-    return undefined;
+    if (!overlays.weatherRadar) return undefined;
+    // Cache-busting param forces Leaflet to re-request the (otherwise cached)
+    // tiles so the radar picture keeps up while the map stays open.
+    const id = setInterval(() => {
+      radarLayerRef.current?.setParams({ _t: Date.now() }, false);
+    }, NEXRAD_REFRESH_MS);
+    return () => clearInterval(id);
   }, [overlays.weatherRadar, mapRef]);
 
   const selected = useMemo(

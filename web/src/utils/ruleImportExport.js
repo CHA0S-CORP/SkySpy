@@ -19,7 +19,48 @@ const VALID_CONDITION_TYPES = [
   'type',
 ];
 
-const VALID_OPERATORS = ['equals', 'contains', 'starts_with'];
+// Legacy file operators plus the backend's own names (services/alerts.py).
+const LEGACY_OPERATOR_MAP = {
+  equals: 'eq',
+  not_equals: 'neq',
+  starts_with: 'startswith',
+  ends_with: 'endswith',
+};
+const BACKEND_OPERATORS = [
+  'eq',
+  'neq',
+  'lt',
+  'le',
+  'lte',
+  'gt',
+  'ge',
+  'gte',
+  'contains',
+  'startswith',
+  'endswith',
+  'regex',
+];
+const VALID_OPERATORS = [...Object.keys(LEGACY_OPERATOR_MAP), ...BACKEND_OPERATORS];
+// Legacy (RuleForm) condition types -> backend type + implied operator.
+const LEGACY_TYPE_MAP = {
+  hex: { type: 'icao' },
+  altitude_above: { type: 'altitude', operator: 'gt' },
+  altitude_below: { type: 'altitude', operator: 'lt' },
+  speed_above: { type: 'speed', operator: 'gt' },
+  speed_below: { type: 'speed', operator: 'lt' },
+  distance_within: { type: 'distance', operator: 'lt' },
+};
+const BOOLEAN_TYPES = ['military', 'emergency'];
+
+/** True for the backend `{logic, groups: [{logic, conditions: []}]}` shape. */
+function isGroupedConditions(conditions) {
+  return (
+    !!conditions &&
+    typeof conditions === 'object' &&
+    !Array.isArray(conditions) &&
+    Array.isArray(conditions.groups)
+  );
+}
 const VALID_PRIORITIES = ['info', 'warning', 'critical', 'emergency'];
 
 /**
@@ -180,6 +221,35 @@ function validateCondition(condition, index) {
 }
 
 /**
+ * Validate one condition of the grouped (backend) shape. The type is not
+ * restricted to the legacy list — the server owns the set of rule types.
+ */
+function validateGroupedCondition(condition, index) {
+  const errors = [];
+  if (!condition || typeof condition !== 'object') {
+    errors.push(`Condition ${index + 1}: Invalid condition format`);
+    return errors;
+  }
+  if (!condition.type || typeof condition.type !== 'string') {
+    errors.push(`Condition ${index + 1}: Type is required`);
+  }
+  if (condition.operator && !VALID_OPERATORS.includes(condition.operator)) {
+    errors.push(
+      `Condition ${index + 1}: Invalid operator "${condition.operator}". Valid operators: ${VALID_OPERATORS.join(', ')}`
+    );
+  }
+  if (
+    !BOOLEAN_TYPES.includes(condition.type) &&
+    (condition.value === undefined ||
+      condition.value === null ||
+      (typeof condition.value === 'string' && condition.value.trim() === ''))
+  ) {
+    errors.push(`Condition ${index + 1}: Value is required for type "${condition.type}"`);
+  }
+  return errors;
+}
+
+/**
  * Validate a single rule object
  */
 function validateRule(rule, index) {
@@ -205,9 +275,26 @@ function validateRule(rule, index) {
     );
   }
 
-  // Conditions validation
+  // Conditions validation. Two accepted shapes: the legacy flat array, and the
+  // backend's grouped object — which is what this app exports, so a backup
+  // could not be re-imported while only arrays were accepted.
   if (!rule.conditions) {
     errors.push(`${ruleLabel}: Conditions are required`);
+  } else if (isGroupedConditions(rule.conditions)) {
+    let total = 0;
+    rule.conditions.groups.forEach((group, groupIndex) => {
+      const list = group?.conditions;
+      if (!Array.isArray(list)) {
+        errors.push(`${ruleLabel}: Group ${groupIndex + 1} conditions must be an array`);
+        return;
+      }
+      list.forEach((condition, condIndex) => {
+        total += 1;
+        const conditionErrors = validateGroupedCondition(condition, condIndex);
+        errors.push(...conditionErrors.map((e) => `${ruleLabel} - Group ${groupIndex + 1} ${e}`));
+      });
+    });
+    if (total === 0) errors.push(`${ruleLabel}: At least one condition is required`);
   } else if (!Array.isArray(rule.conditions)) {
     errors.push(`${ruleLabel}: Conditions must be an array`);
   } else if (rule.conditions.length === 0) {
@@ -352,22 +439,48 @@ export function parseImportFile(file) {
   });
 }
 
+function toApiCondition(c) {
+  const legacy = LEGACY_TYPE_MAP[c.type];
+  const type = legacy?.type || c.type;
+  const rawOp = legacy?.operator || c.operator || 'eq';
+  const operator = LEGACY_OPERATOR_MAP[rawOp] || rawOp;
+  const value =
+    BOOLEAN_TYPES.includes(type) && (c.value == null || c.value === '') ? 'true' : c.value;
+  return { type, operator, value: value == null ? '' : String(value) };
+}
+
 /**
- * Convert imported rule to API format
+ * Convert an imported rule to the `alert-rule-create` params.
+ *
+ * The server stores `conditions` as `{logic, groups: [{logic, conditions}]}`
+ * with operators eq/contains/startswith/… and reads `cooldown_minutes`. The
+ * old output (flat array, operator "equals", `cooldown` in seconds) was
+ * accepted but produced rules that never matched and ignored the cooldown.
  */
 export function convertToApiFormat(rule) {
+  const source = rule.conditions;
+  const conditions = isGroupedConditions(source)
+    ? {
+        ...source,
+        logic: source.logic || 'AND',
+        groups: source.groups.map((g) => ({
+          ...g,
+          logic: g?.logic || 'AND',
+          conditions: (g?.conditions || []).map(toApiCondition),
+        })),
+      }
+    : {
+        logic: 'AND',
+        groups: [{ logic: 'AND', conditions: (source || []).map(toApiCondition) }],
+      };
+  const minutes = Number(rule.cooldown_minutes);
   return {
     name: rule.name.trim(),
     description: rule.description || '',
     enabled: rule.enabled !== false,
-    severity: rule.priority || 'info',
     priority: rule.priority || 'info',
-    conditions: rule.conditions.map((c) => ({
-      type: c.type,
-      operator: c.operator || 'equals',
-      value: c.value ?? '',
-    })),
-    cooldown: typeof rule.cooldown_minutes === 'number' ? rule.cooldown_minutes * 60 : 300, // Default 5 minutes in seconds
+    conditions,
+    cooldown_minutes: Number.isFinite(minutes) && minutes >= 0 ? Math.round(minutes) : 5,
   };
 }
 

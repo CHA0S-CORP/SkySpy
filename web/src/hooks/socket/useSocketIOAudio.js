@@ -122,27 +122,54 @@ const handleNewTransmission = (transmission) => {
  * @param {Object} transmission - Transmission data
  */
 const processTransmission = (transmission) => {
-  // Enrich transmission with defaults
-  const enrichedTransmission = {
-    channel_name: transmission.channel_name || 'Unknown Channel',
-    frequency_mhz: transmission.frequency_mhz || 0,
-    format: transmission.format || 'mp3',
-    file_size_bytes: transmission.file_size_bytes || 0,
-    transcription_status: transmission.transcription_status || 'pending',
-    transcript: transmission.transcript || null,
-    transcript_confidence: transmission.transcript_confidence || null,
-    transcript_language: transmission.transcript_language || null,
-    transcription_error: transmission.transcription_error || null,
-    created_at: transmission.created_at || new Date().toISOString(),
-    filename: transmission.filename || '',
-    s3_url: transmission.s3_url || transmission.audio_url || '',
-    ...transmission,
-  };
+  // The backend reuses this event for transcription status updates, which are
+  // PARTIAL payloads using different field names ({status, confidence, language,
+  // error} — services/audio.py broadcast_transcription_event). Map those onto the
+  // stored field names, dropping undefined so they never clobber known values.
+  const mapped = { ...transmission };
+  if (mapped.transcription_status == null && typeof transmission.status === 'string') {
+    mapped.transcription_status = transmission.status;
+  }
+  if (mapped.transcript_confidence == null && transmission.confidence != null) {
+    mapped.transcript_confidence = transmission.confidence;
+  }
+  if (mapped.transcript_language == null && transmission.language != null) {
+    mapped.transcript_language = transmission.language;
+  }
+  if (mapped.transcription_error == null && transmission.error != null) {
+    mapped.transcription_error = transmission.error;
+  }
+  if (!mapped.s3_url && transmission.audio_url) mapped.s3_url = transmission.audio_url;
+  Object.keys(mapped).forEach((k) => {
+    if (mapped[k] === undefined) delete mapped[k];
+  });
 
   // Add to recent transmissions or update existing one
   const existingIndex = globalAudioState.recentTransmissions.findIndex(
     (t) => t.id === transmission.id
   );
+  const existing =
+    existingIndex !== -1 ? globalAudioState.recentTransmissions[existingIndex] : null;
+
+  // Defaults apply only to a record we haven't seen; an update merges onto the
+  // stored record so a status event can't reset created_at / size / status.
+  const enrichedTransmission = existing
+    ? { ...existing, ...mapped }
+    : {
+        channel_name: 'Unknown Channel',
+        frequency_mhz: 0,
+        format: 'mp3',
+        file_size_bytes: 0,
+        transcription_status: 'pending',
+        transcript: null,
+        transcript_confidence: null,
+        transcript_language: null,
+        transcription_error: null,
+        created_at: new Date().toISOString(),
+        filename: '',
+        s3_url: '',
+        ...mapped,
+      };
 
   if (existingIndex !== -1) {
     // Update existing transmission (e.g., when transcript completes)
@@ -292,7 +319,9 @@ export function useSocketIOAudio(apiBase) {
     onDisconnect: handleDisconnect,
     onError: handleError,
     reconnectConfig: {
-      reconnectionAttempts: 10,
+      // Never give up: a finite cap left the live feed dead after a backend
+      // restart / few minutes of network loss, with no retry affordance.
+      reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
       reconnectionDelayMax: 30000,
     },

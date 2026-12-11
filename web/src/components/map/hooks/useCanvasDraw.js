@@ -147,6 +147,8 @@ export function useCanvasDraw({
   const fpsRef = useRef({ frames: 0, lastTime: Date.now(), fps: 0 });
   const historyRef = useRef({});
   const trackHistoryRef = useRef({});
+  // Survives draw-effect restarts so flash/pulse phase doesn't reset to 0
+  const frameCountRef = useRef(0);
 
   // Per-frame draw inputs (aircraft positions, cursor, tracks, safety events,
   // measurement points, aviation overlays) are read through this ref so the
@@ -478,9 +480,8 @@ export function useCanvasDraw({
     const isPro = config.mapMode === 'pro';
     // Phase 5.1: Get theme colors for Pro mode (using hook)
     const themeColors = isPro ? proThemeColors : null;
-    let frameCount = 0;
     const draw = () => {
-      frameCount++;
+      const frameCount = ++frameCountRef.current;
       // Read the latest per-frame data from the ref (see liveDrawRef above) so
       // the loop reflects live updates without needing to restart.
       const {
@@ -505,7 +506,9 @@ export function useCanvasDraw({
       const sortedAircraft =
         interp && rawAircraft
           ? rawAircraft.map((ac) => {
-              const p = interp[ac.hex?.toUpperCase()];
+              // Playback aircraft carry historical positions — never overlay
+              // the live interpolated position for a hex still tracked live.
+              const p = ac.isPlayback ? null : interp[ac.hex?.toUpperCase()];
               return p && Number.isFinite(p.lat) && Number.isFinite(p.lon)
                 ? {
                     ...ac,

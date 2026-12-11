@@ -1,8 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { API_BASE_URL } from '../utils/config';
+import { withAuth } from '../lib/authHeader';
 
-// The bulk airframe endpoint is cache-only and cheap, but still capped server-side.
+// The bulk airframe endpoint is cache-only and cheap, but still capped server-side
+// at this many hexes PER REQUEST — larger sets are split into several requests.
 const MAX_HEXES = 100;
+// Upper bound on hexes enriched at once (=> at most 10 parallel requests).
+const MAX_TOTAL_HEXES = 1000;
 // Don't refetch on every socket tick; wait for the hex set to settle first.
 const DEBOUNCE_MS = 400;
 
@@ -10,9 +14,10 @@ const DEBOUNCE_MS = 400;
  * Dedupe + upper-case + cap a list of ICAO hexes. Returns a stable, sorted array
  * so callers can key on the joined string and skip redundant refetches.
  * @param {(string|undefined|null)[]} hexes
+ * @param {number} [limit] - max hexes returned (default: one request's worth)
  * @returns {string[]}
  */
-export function normalizeHexes(hexes) {
+export function normalizeHexes(hexes, limit = MAX_HEXES) {
   if (!Array.isArray(hexes)) return [];
   const seen = new Set();
   for (const h of hexes) {
@@ -20,7 +25,19 @@ export function normalizeHexes(hexes) {
     const up = String(h).trim().toUpperCase();
     if (up) seen.add(up);
   }
-  return Array.from(seen).sort().slice(0, MAX_HEXES);
+  return Array.from(seen).sort().slice(0, limit);
+}
+
+/**
+ * Split a hex list into request-sized chunks.
+ * @param {string[]} hexes
+ * @param {number} [size]
+ * @returns {string[][]}
+ */
+export function chunkHexes(hexes, size = MAX_HEXES) {
+  const out = [];
+  for (let i = 0; i < hexes.length; i += size) out.push(hexes.slice(i, i + size));
+  return out;
 }
 
 /**
@@ -43,7 +60,7 @@ export function aggregateFlags(info) {
 
 async function getJson(url, fallback) {
   try {
-    const res = await fetch(url);
+    const res = await fetch(url, { headers: withAuth() });
     if (!res.ok) return fallback;
     const ct = res.headers.get('content-type');
     if (!ct || !ct.includes('application/json')) return fallback;
@@ -69,7 +86,9 @@ async function getJson(url, fallback) {
  * @returns {{ [hex: string]: object }}
  */
 export function useBulkAircraftInfo(hexes, apiBase = API_BASE_URL) {
-  const normalized = useMemo(() => normalizeHexes(hexes), [hexes]);
+  // Sorting then truncating to one request's worth meant only the 100 lowest
+  // hexes were ever enriched on a busy list; take them all and chunk instead.
+  const normalized = useMemo(() => normalizeHexes(hexes, MAX_TOTAL_HEXES), [hexes]);
   // Stable key: only a real change to the hex *set* should drive a refetch.
   const key = normalized.join(',');
 
@@ -87,21 +106,32 @@ export function useBulkAircraftInfo(hexes, apiBase = API_BASE_URL) {
 
     let cancelled = false;
     const timer = setTimeout(async () => {
-      const url = `${apiBase}/api/v1/airframes/bulk?icao=${encodeURIComponent(key)}`;
-      const data = await getJson(url, null);
+      const chunks = chunkHexes(key.split(','));
+      const results = await Promise.all(
+        chunks.map((chunk) =>
+          getJson(
+            `${apiBase}/api/v1/airframes/bulk?icao=${encodeURIComponent(chunk.join(','))}`,
+            null
+          )
+        )
+      );
       if (cancelled) return;
-      // Resilient to errors / unexpected shapes: fall back to {}.
-      const aircraft = data && typeof data.aircraft === 'object' ? data.aircraft : null;
-      if (!aircraft) {
-        setMap({});
-        return;
-      }
+      const prev = mapRef.current;
       const next = {};
-      for (const [hex, info] of Object.entries(aircraft)) {
-        if (!info || typeof info !== 'object') continue;
-        const up = String(hex).toUpperCase();
-        next[up] = { ...info, ...aggregateFlags(info) };
-      }
+      results.forEach((data, i) => {
+        const aircraft = data && typeof data.aircraft === 'object' ? data.aircraft : null;
+        if (!aircraft) {
+          // Failed / malformed chunk: keep the last-known enrichment for its
+          // hexes rather than wiping thumbnails + flags on a transient error.
+          for (const hex of chunks[i]) if (prev[hex]) next[hex] = prev[hex];
+          return;
+        }
+        for (const [hex, info] of Object.entries(aircraft)) {
+          if (!info || typeof info !== 'object') continue;
+          const up = String(hex).toUpperCase();
+          next[up] = { ...info, ...aggregateFlags(info) };
+        }
+      });
       setMap(next);
     }, DEBOUNCE_MS);
 

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Icon } from '../../v2/primitives';
 import { useWildfireBundle } from '../../../hooks/queries';
 import { CameraLightbox } from '../../v2/screens/wildfires/CameraLightbox';
+import { sanitizeHtml, safeHttpUrl } from '../../../lib/sanitize';
 
 /**
  * Threat tier → ember color, mirroring the canvas marker + libwatchduty tiers
@@ -186,8 +187,8 @@ export function WildfirePanel({ fire, onClose }) {
               <span className="lm-fire__report-time">{ago(r.date_created) || ''}</span>
               <span
                 className="lm-fire__report-msg"
-                // Watch Duty report messages are short server-sanitized HTML fragments.
-                dangerouslySetInnerHTML={{ __html: r.message || '' }}
+                // Third-party HTML: never trust it — sanitize to a tight allow-list.
+                dangerouslySetInnerHTML={{ __html: sanitizeHtml(r.message) }}
               />
             </li>
           ))}
@@ -199,7 +200,11 @@ export function WildfirePanel({ fire, onClose }) {
             <ul className="lm-fire__feeds">
               {feeds.slice(0, 5).map((f) => (
                 <li key={f.feed_id} className="lm-fire__feed">
-                  <a href={f.listen_url} target="_blank" rel="noopener noreferrer">
+                  <a
+                    href={safeHttpUrl(f.listen_url) || undefined}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
                     <Icon name="radio" size={13} strokeWidth={1.7} />
                     <span className="lm-fire__feed-name">{f.name}</span>
                   </a>

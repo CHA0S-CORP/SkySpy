@@ -49,4 +49,32 @@ describe('useMapAcarsData', () => {
     expect(mockWsRequest).not.toHaveBeenCalledWith('acars-status', expect.anything());
     expect(mockFetch).toHaveBeenCalledWith('http://localhost:8000/api/v1/acars/status');
   });
+
+  it('looks up an unknown callsign at most once across aircraft ticks, even on failure', async () => {
+    mockFetch.mockResolvedValue({ ok: false, headers: new Headers() });
+    mockWsRequest.mockRejectedValue(new Error('timeout'));
+
+    const props = {
+      ...baseProps,
+      wsAcarsMessages: [{ callsign: 'UAL123' }],
+      wsConnected: true,
+      wsRequest: mockWsRequest,
+      showAcarsPanel: true,
+    };
+
+    const { rerender } = renderHook((p) => useMapAcarsData(p), { initialProps: props });
+
+    await waitFor(() => {
+      expect(mockWsRequest).toHaveBeenCalledWith('sightings', expect.anything());
+    });
+
+    // Each aircraft tick delivers a fresh array, re-running the lookup effect
+    for (let i = 0; i < 5; i++) {
+      rerender({ ...props, aircraft: [{ hex: `abc${i}`, flight: 'DAL9' }] });
+      await Promise.resolve();
+    }
+
+    const sightingsCalls = mockWsRequest.mock.calls.filter(([type]) => type === 'sightings');
+    expect(sightingsCalls).toHaveLength(1);
+  });
 });

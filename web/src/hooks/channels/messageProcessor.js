@@ -192,8 +192,18 @@ export function processAircraftSnapshot(data, setAircraft, setStats) {
  * Handles two formats:
  * 1. Full update: { type: "full", aircraft: [...] }
  * 2. Delta update: { type: "delta", added: [...], updated: [...], removed: [...] }
+ *
+ * @param {Object} data - Wrapped message ({ type, data })
+ * @param {Function} setAircraft - React setState function
+ * @param {Object} [options]
+ * @param {(hex: string) => boolean} [options.hasAircraft] - Whether the client
+ *   currently holds this aircraft. When given, delta `updated` entries for
+ *   unknown aircraft are dropped instead of creating field-less stubs.
+ * @param {() => void} [options.onUnknownPartial] - Called once per message when
+ *   such an entry was dropped (the caller should request a fresh snapshot).
  */
-export function processAircraftUpdate(data, setAircraft) {
+export function processAircraftUpdate(data, setAircraft, options = {}) {
+  const { hasAircraft, onUnknownPartial } = options;
   const payload = data?.data;
   const updateType = payload?.type;
 
@@ -208,18 +218,32 @@ export function processAircraftUpdate(data, setAircraft) {
     // partial mode (absent fields become null and mergeAircraftFields keeps
     // the previously-known values instead of clobbering with false/0 defaults)
     const updates = {};
-    const collectUpdates = (list, options) => {
+    let unknownPartial = false;
+    const collectUpdates = (list, normalizeOptions) => {
       list.forEach((ac) => {
         if (ac && typeof ac === 'object') {
-          const normalized = normalizeAircraft(ac, options);
-          if (normalized.hex) {
-            updates[normalized.hex] = mergeAircraftFields(updates[normalized.hex], normalized);
+          const normalized = normalizeAircraft(ac, normalizeOptions);
+          if (!normalized.hex) return;
+          // A partial (changed-fields-only) record for an aircraft we don't hold
+          // would create a stub with no callsign/type/position. Drop it and let
+          // the caller re-sync from a snapshot instead.
+          if (
+            normalizeOptions?.partial &&
+            typeof hasAircraft === 'function' &&
+            !updates[normalized.hex] &&
+            !pendingAircraftUpdates[normalized.hex] &&
+            !hasAircraft(normalized.hex)
+          ) {
+            unknownPartial = true;
+            return;
           }
+          updates[normalized.hex] = mergeAircraftFields(updates[normalized.hex], normalized);
         }
       });
     };
     collectUpdates(added);
     collectUpdates(updated, { partial: true });
+    if (unknownPartial) onUnknownPartial?.();
     if (Object.keys(updates).length > 0) {
       queueAircraftUpdate(updates, setAircraft);
     }

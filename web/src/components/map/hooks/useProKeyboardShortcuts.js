@@ -23,9 +23,13 @@ export function useProKeyboardShortcuts({ mapMode, state, actions }) {
       if (
         e.target.tagName === 'INPUT' ||
         e.target.tagName === 'TEXTAREA' ||
+        e.target.tagName === 'SELECT' ||
         e.target.isContentEditable
       )
         return;
+
+      // Leave browser/OS chords (Cmd/Ctrl+C, Cmd+F, Cmd+1..5, Alt+...) alone
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       const key = e.key.toLowerCase();
 
@@ -121,7 +125,9 @@ export function useProKeyboardShortcuts({ mapMode, state, actions }) {
         case 'escape': // Clear measurement/selection
           actions.setMeasurementPoints([]);
           if (!state.panelPinned) {
-            actions.setSelectedAircraft(null);
+            // Prefer MapView's deselect path: it also clears the `selected`
+            // hash param, otherwise the URL-sync effect re-selects immediately.
+            (actions.selectAircraft ?? actions.setSelectedAircraft)(null);
           }
           actions.setHoverInfo(null);
           break;

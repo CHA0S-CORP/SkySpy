@@ -158,10 +158,13 @@ function CreateUserModal({ roles, onClose, onCreated }) {
     const role = roles.find((r) => r.name === roleName);
     setBusy(true);
     try {
+      // Email is optional in the form but the API rejects a blank string, so
+      // leave the key out entirely when nothing was entered.
+      const trimmedEmail = email.trim();
       await adminApi.users.create({
         username: username.trim(),
         password,
-        email: email.trim(),
+        ...(trimmedEmail ? { email: trimmedEmail } : {}),
         role_ids: role ? [role.id] : [],
       });
       toast('User created');

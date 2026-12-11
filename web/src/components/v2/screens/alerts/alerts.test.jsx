@@ -6,6 +6,8 @@ import { AlertsScreen } from './AlertsScreen';
 import {
   buildConditionsPayload,
   buildRulePayload,
+  isBlankCond,
+  usableConds,
   matchCount,
   ruleCondSummary,
   ruleToForm,
@@ -82,7 +84,76 @@ describe('alertsModel', () => {
         groups: [{ conditions: [{ type: 'class', operator: 'regex', value: '^(fire|police)$' }] }],
       },
     });
-    expect(form.conds).toEqual([{ field: 'Aircraft Class', op: 'is any of', val: 'fire,police' }]);
+    // Rows carry their group index so multi-group rules survive an edit.
+    expect(form.conds).toEqual([
+      { field: 'Aircraft Class', op: 'is any of', val: 'fire,police', g: 0 },
+    ]);
+  });
+
+  it('drops blank-valued conditions from the payload', () => {
+    const payload = buildConditionsPayload([
+      { field: 'Callsign', op: 'contains', val: '   ' },
+      { field: 'Squawk', op: 'in list', val: ' , ' },
+      { field: 'Aircraft Class', op: 'is any of', val: '' },
+      { field: 'Altitude', op: 'less than', val: '1000' },
+    ]);
+    expect(payload.groups).toEqual([
+      { logic: 'AND', conditions: [{ type: 'altitude', operator: 'lt', value: '1000' }] },
+    ]);
+    expect(usableConds([{ field: 'Callsign', op: 'contains', val: '' }])).toEqual([]);
+    expect(isBlankCond({ field: 'Altitude', op: 'equals', val: '0' })).toBe(false);
+  });
+
+  it('keeps conditions the builder cannot represent intact across an edit', () => {
+    const conditions = {
+      logic: 'OR',
+      groups: [
+        {
+          logic: 'OR',
+          conditions: [
+            { type: 'turbulence_level', operator: 'ge', value: 'moderate' },
+            { type: 'callsign', operator: 'startswith', value: 'RCH' },
+          ],
+        },
+        {
+          logic: 'AND',
+          conditions: [
+            { type: 'callsign', operator: 'regex', value: '^N\\d+$' },
+            { type: 'altitude', operator: 'lt', value: '1000' },
+          ],
+        },
+      ],
+    };
+    const form = ruleToForm({ name: 'Advanced', conditions });
+    // Unknown type, unsupported operators and a hand-written regex are locked,
+    // not rewritten to "ICAO Hex" / "equals" / "contains".
+    expect(form.conds.map((c) => !!c.locked)).toEqual([true, true, true, false]);
+    const payload = buildRulePayload({
+      name: form.name,
+      priority: form.priority,
+      conds: form.conds,
+      cooldownSeconds: form.cooldownSeconds,
+      enabled: form.enabled,
+      condMeta: form.condMeta,
+    });
+    expect(payload.conditions).toEqual(conditions);
+  });
+
+  it('writes an edited value back into its original group', () => {
+    const form = ruleToForm({
+      name: 'Two groups',
+      conditions: {
+        logic: 'OR',
+        groups: [
+          { logic: 'AND', conditions: [{ type: 'icao', operator: 'eq', value: 'A1' }] },
+          { logic: 'AND', conditions: [{ type: 'squawk', operator: 'eq', value: '7700' }] },
+        ],
+      },
+    });
+    const conds = form.conds.map((c, i) => (i === 1 ? { ...c, val: '7600' } : c));
+    const payload = buildConditionsPayload(conds, form.condMeta);
+    expect(payload.logic).toBe('OR');
+    expect(payload.groups.map((g) => g.conditions[0].value)).toEqual(['A1', '7600']);
   });
 
   it('matchCount classifies live aircraft for the class filter', () => {
@@ -204,6 +275,29 @@ describe('AlertsScreen', () => {
     expect(payload.name).toBe('Military Aircraft Alert');
     expect(payload.priority).toBe('warning');
     expect(mockRefetch).toHaveBeenCalled();
+  });
+
+  it('blocks save and keeps the modal open when a condition is blank', async () => {
+    const wsRequest = vi.fn().mockResolvedValue({ id: 99 });
+    renderScreen({ wsRequest });
+    fireEvent.click(screen.getByTestId('v2-alerts-new-rule'));
+    // Default row is "ICAO Hex equals <blank>" — must never be sent.
+    fireEvent.click(screen.getByText('Create Rule'));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/at least one condition/i);
+    expect(wsRequest).not.toHaveBeenCalledWith('alert-rule-create', expect.anything());
+    expect(screen.getByText('Quick Start Templates')).toBeInTheDocument();
+  });
+
+  it('keeps the modal open with its contents when the server rejects the rule', async () => {
+    const wsRequest = vi.fn().mockResolvedValue({ error: 'invalid' });
+    mockRefetch.mockClear();
+    renderScreen({ wsRequest });
+    fireEvent.click(screen.getByTestId('v2-alerts-new-rule'));
+    fireEvent.click(screen.getByText('Military Aircraft'));
+    fireEvent.click(screen.getByText('Create Rule'));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/not saved/i);
+    expect(screen.getByLabelText('Rule name').value).toBe('Military Aircraft Alert');
+    expect(mockRefetch).not.toHaveBeenCalled();
   });
 
   it('switches to notifications tab with local sink + channel manager', () => {

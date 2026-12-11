@@ -40,10 +40,14 @@ export function useTrackHistory({
   selectedAircraft,
   wsRequest,
   wsConnected,
+  // When true (playback mode) live positions are neither accumulated nor fetched,
+  // so live trails don't bleed into the historical picture.
+  paused = false,
 }) {
   // Track aircraft position history for trails and profile charts
   // Faster updates for smoother trails
   useEffect(() => {
+    if (paused) return;
     const now = Date.now();
     const maxAge = 5 * 60 * 1000; // 5 minutes of history
 
@@ -77,10 +81,10 @@ export function useTrackHistory({
             updated[ac.hex].push({
               lat: ac.lat,
               lon: ac.lon,
-              alt: ac.alt_baro || ac.alt_geom || ac.alt,
-              spd: ac.gs || ac.tas || ac.ias,
+              alt: [ac.alt_baro, ac.alt_geom, ac.alt].find((v) => typeof v === 'number'),
+              spd: ac.gs ?? ac.tas ?? ac.ias,
               vs: ac.vr ?? ac.baro_rate ?? ac.geom_rate ?? 0,
-              trk: ac.track || ac.true_heading || ac.mag_heading,
+              trk: ac.track ?? ac.true_heading ?? ac.mag_heading,
               dist: dist,
               time: now,
             });
@@ -147,7 +151,7 @@ export function useTrackHistory({
         return hasChanges ? updated : prev;
       });
     }
-  }, [sortedAircraft, feederLat, feederLon, showShortTracks]);
+  }, [sortedAircraft, feederLat, feederLon, showShortTracks, paused]);
 
   // Ref for aircraft list to avoid stale closures in interval
   const aircraftForShortTracksRef = useRef(sortedAircraft);
@@ -159,7 +163,7 @@ export function useTrackHistory({
   // Merges historical API data with real-time positions for complete trails
   // Uses an interval instead of re-running on aircraft changes to prevent API spam
   useEffect(() => {
-    if (!showShortTracks) return;
+    if (!showShortTracks || paused) return;
 
     const baseUrl = config.apiBaseUrl || '';
     const REFRESH_INTERVAL = 60000; // Refresh historical data every 60 seconds to fill gaps
@@ -319,5 +323,5 @@ export function useTrackHistory({
     const intervalId = setInterval(fetchShortTracks, FETCH_INTERVAL);
 
     return () => clearInterval(intervalId);
-  }, [showShortTracks, config.apiBaseUrl, wsRequest, wsConnected, selectedAircraft?.hex]);
+  }, [showShortTracks, config.apiBaseUrl, wsRequest, wsConnected, selectedAircraft?.hex, paused]);
 }

@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { authFetch } from '../../lib/tokenRefresh';
 import { Icon } from '../v2/primitives';
 import { LockedFeature } from './LockedFeature';
 import { withAuth } from '../../lib/authHeader';
@@ -28,7 +29,9 @@ export function AcarsAiAnalysis({ apiBase, id }) {
 
     setStatus('loading');
     try {
-      const res = await fetch(`${apiBase}/api/v1/acars/${id}/ai-analysis`, { headers: withAuth() });
+      const res = await authFetch(`${apiBase}/api/v1/acars/${id}/ai-analysis`, {
+        headers: withAuth(),
+      });
       // 401/403 = AI is gated for this (anonymous) user — offer sign-in.
       if (res.status === 401 || res.status === 403) {
         setStatus('locked');

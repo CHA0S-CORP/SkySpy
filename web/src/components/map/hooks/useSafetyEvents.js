@@ -147,12 +147,12 @@ export function useSafetyEvents({
             horizontalNm = Math.sqrt(dLat * dLat + dLon * dLon).toFixed(1);
           }
 
-          if (ac1?.alt && ac2?.alt) {
+          if (typeof ac1?.alt === 'number' && typeof ac2?.alt === 'number') {
             verticalFt = Math.round(Math.abs(ac2.alt - ac1.alt));
           }
         } else if (event.icao) {
           const ac = aircraft.find((a) => a.hex?.toLowerCase() === event.icao?.toLowerCase());
-          if (ac?.alt) {
+          if (typeof ac?.alt === 'number') {
             verticalFt = Math.round(ac.alt);
           }
           if (
@@ -160,8 +160,8 @@ export function useSafetyEvents({
             event.event_type?.includes('descent') ||
             event.event_type?.includes('climb')
           ) {
-            const vs = ac?.baro_rate || ac?.geom_rate;
-            if (vs !== undefined) {
+            const vs = ac?.vr ?? ac?.baro_rate ?? ac?.geom_rate;
+            if (typeof vs === 'number') {
               verticalFt = `${vs > 0 ? '+' : ''}${Math.round(vs)} fpm`;
             }
           }
@@ -271,7 +271,7 @@ export function useSafetyEvents({
 
         sendNotification(
           `🚨 ${meaning}`,
-          `${callsign} squawking ${ac.squawk || 'emergency'}\nAlt: ${ac.alt?.toLocaleString() || '?'}ft`,
+          `${callsign} squawking ${ac.squawk || 'emergency'}\nAlt: ${typeof ac.alt === 'number' ? `${ac.alt.toLocaleString()}ft` : ac.alt || '?'}`,
           `emergency-${emergencyKey}`,
           true
         );

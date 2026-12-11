@@ -147,6 +147,8 @@ export class CanvasAircraftLayer {
     this._omega = new Map(); // hex → smoothed turn rate (deg/s)
     this._track = new Map(); // hex → { track, t } last sample
     this._lastSeen = new Map(); // hex → last time a fresh position was present
+    this._posSig = new Map(); // hex → last "lat,lon" seen (movement detection)
+    this._seenTs = new Map(); // hex → last record timestamp folded into _lastSeen
 
     // Server-side clusters (low zoom). When non-null the frame draws cluster
     // bubbles instead of individual darts. clusterIndex is rebuilt each frame
@@ -164,6 +166,7 @@ export class CanvasAircraftLayer {
     this.airportIndex = []; // [{x, y, ap}] rebuilt each frame for airport hit-test
     this.hoveredAirport = null;
     this.airspaceIndex = []; // [{rings|disc, poly}] rebuilt each frame for airspace hit-test
+    this.airmetIndex = []; // [{rings, poly}] rebuilt each frame for AIRMET hit-test
     this.hoveredAirspace = null;
     this.hoveredAirmet = null;
     this.airspaceClasses = null; // {B:true,...} class visibility filter, or null (=all)
@@ -231,8 +234,27 @@ export class CanvasAircraftLayer {
       present.add(hex);
       const live = this.positionsRef?.current?.[hex];
       const track = Number.isFinite(live?.track) ? live.track : (raw.track ?? raw.hdg);
-      // freshness: a live interpolated position (or a base lat/lon) counts as seen
-      if (live || Number.isFinite(raw.lat)) this._lastSeen.set(hex, now);
+      // Freshness for coast detection. The base record keeps its last lat/lon
+      // forever (merges never null it), so mere presence of a position says
+      // nothing — only a position that actually MOVED, or a fresh server-side
+      // position age (seen_pos, carried on full records), counts as seen.
+      const pLat = Number.isFinite(live?.lat) ? live.lat : raw.lat;
+      const pLon = Number.isFinite(live?.lon) ? live.lon : raw.lon;
+      if (Number.isFinite(pLat) && Number.isFinite(pLon)) {
+        const sig = `${pLat.toFixed(5)},${pLon.toFixed(5)}`;
+        if (this._posSig.get(hex) !== sig) {
+          this._posSig.set(hex, sig);
+          this._lastSeen.set(hex, now);
+        } else {
+          const age = raw.seen_pos ?? raw.seen;
+          const ts = raw._clientTimestamp;
+          if (Number.isFinite(age) && Number.isFinite(ts) && this._seenTs.get(hex) !== ts) {
+            this._seenTs.set(hex, ts);
+            const seenAt = Math.min(now, ts - age * 1000);
+            if (seenAt > (this._lastSeen.get(hex) ?? 0)) this._lastSeen.set(hex, seenAt);
+          }
+        }
+      }
       if (!Number.isFinite(track)) continue;
       const prev = this._track.get(hex);
       if (prev && now > prev.t) {
@@ -252,7 +274,7 @@ export class CanvasAircraftLayer {
       }
     }
     // prune caches for aircraft no longer present
-    for (const m of [this._omega, this._track, this._lastSeen]) {
+    for (const m of [this._omega, this._track, this._lastSeen, this._posSig, this._seenTs]) {
       for (const hex of m.keys()) if (!present.has(hex)) m.delete(hex);
     }
   }
@@ -461,7 +483,9 @@ export class CanvasAircraftLayer {
       const track = a.track ?? a.hdg ?? 0;
       const sevColor = severityColor(a, isSafety);
       const seen = this._lastSeen.get(v.hex);
-      const coasting = disp.showCoast && seen != null && now - seen > coastMs;
+      // Airborne only: a parked aircraft legitimately reports an unchanging
+      // position, so "hasn't moved" is not staleness on the ground.
+      const coasting = disp.showCoast && altitudeOf(a) > 0 && seen != null && now - seen > coastMs;
 
       if (isSafety && sevColor) drawSafetyRing(ctx, x, y, sevColor, this.frame);
       if (selected) drawSelectionRing(ctx, x, y, this.frame);

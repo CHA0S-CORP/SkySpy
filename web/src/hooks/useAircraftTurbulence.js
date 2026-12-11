@@ -18,8 +18,10 @@ import { useApi } from './useApi';
  * @returns {{ byHex: Map<string, {score:number, level:string}>, loading: boolean, error: (Error|null) }}
  */
 export function useAircraftTurbulence({ enabled = true, interval = 60000, apiBase = '' } = {}) {
+  // A null endpoint disables useApi outright (a null interval alone would still
+  // issue one request).
   const { data, loading, error } = useApi(
-    '/api/v1/aviation/turbulence/aircraft',
+    enabled ? '/api/v1/aviation/turbulence/aircraft' : null,
     enabled ? interval : null,
     apiBase
   );

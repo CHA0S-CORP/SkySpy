@@ -162,6 +162,7 @@ export function useMSAW(aircraft = [], airports = []) {
   const [terrainGrid, setTerrainGrid] = useState(null);
   const terrainFetchRef = useRef(null);
   const lastBoundsRef = useRef(null);
+  const pendingBoundsRef = useRef(null);
 
   // Persist enabled state to localStorage
   useEffect(() => {
@@ -175,6 +176,9 @@ export function useMSAW(aircraft = [], airports = []) {
   // Fetch terrain grid when enabled and aircraft bounds change
   useEffect(() => {
     if (!enabled || !aircraft?.length) {
+      if (terrainFetchRef.current) clearTimeout(terrainFetchRef.current);
+      terrainFetchRef.current = null;
+      lastBoundsRef.current = null;
       setTerrainGrid(null);
       return;
     }
@@ -214,17 +218,23 @@ export function useMSAW(aircraft = [], airports = []) {
     ) {
       return;
     }
-    lastBoundsRef.current = bounds;
 
-    // Debounce fetch
-    if (terrainFetchRef.current) clearTimeout(terrainFetchRef.current);
+    // Delay the fetch 2s. This effect re-runs on every aircraft update (far more
+    // often than 2s), so the timer lives in a ref that survives re-runs: a
+    // pending timer is left running and simply picks up the latest bounds, and
+    // lastBoundsRef is only recorded once the fetch actually fires.
+    pendingBoundsRef.current = bounds;
+    if (terrainFetchRef.current) return;
     terrainFetchRef.current = setTimeout(async () => {
+      terrainFetchRef.current = null;
+      const fetchBounds = pendingBoundsRef.current;
+      lastBoundsRef.current = fetchBounds;
       try {
         const params = new URLSearchParams({
-          north: bounds.north,
-          south: bounds.south,
-          east: bounds.east,
-          west: bounds.west,
+          north: fetchBounds.north,
+          south: fetchBounds.south,
+          east: fetchBounds.east,
+          west: fetchBounds.west,
           resolution: 25,
         });
         const res = await fetch(`/api/v1/aviation/terrain-grid/?${params}`);
@@ -236,11 +246,15 @@ export function useMSAW(aircraft = [], airports = []) {
         console.warn('[MSAW] Failed to fetch terrain grid:', err);
       }
     }, 2000);
+  }, [enabled, aircraft]);
 
+  // Clear the pending terrain fetch on unmount only
+  useEffect(() => {
     return () => {
       if (terrainFetchRef.current) clearTimeout(terrainFetchRef.current);
+      terrainFetchRef.current = null;
     };
-  }, [enabled, aircraft]);
+  }, []);
 
   /**
    * Toggle MSAW enabled state

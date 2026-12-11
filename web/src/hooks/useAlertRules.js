@@ -1,6 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useSocketApi } from './index';
-import { useSocketIO } from './socket';
 import {
   exportAllRules,
   exportSingleRule,
@@ -25,6 +24,9 @@ export function useAlertRules({ apiBase, wsRequest, wsConnected, onToast }) {
   // Undo delete state
   const [pendingDelete, setPendingDelete] = useState(null);
   const undoTimeoutRef = useRef(null);
+  // The commit function of the delete currently inside its undo window.
+  const pendingCommitRef = useRef(null);
+  const mountedRef = useRef(true);
 
   // Ref to hold wsRequest to avoid stale closures in setTimeout callbacks
   const wsRequestRef = useRef(wsRequest);
@@ -61,79 +63,71 @@ export function useAlertRules({ apiBase, wsRequest, wsConnected, onToast }) {
     return { rules: [] };
   }, [rulesData]);
 
-  // Real-time alert notifications ride the main '/' namespace (the backend
-  // registers no '/alerts' namespace); alert:triggered is emitted to the
-  // topic_alerts room, joined via the subscribe message below.
-  const {
-    connected: alertsConnected,
-    on: onAlertEvent,
-    emit: emitAlertNs,
-  } = useSocketIO({
-    enabled: true,
-    apiBase,
-    namespace: '/',
-    path: '/socket.io',
-  });
-
+  // Real-time alerts. The App-level data socket already subscribes to the
+  // alerts topic and re-dispatches each alert:triggered as the window event
+  // `skyspy:alert:triggered` (hooks/channels/alertHandler.js). Listening to that
+  // — instead of opening a second '/' connection here — avoids receiving (and
+  // discarding) a full duplicate aircraft stream while the Alerts screen is open.
   useEffect(() => {
-    if (alertsConnected) {
-      emitAlertNs('subscribe', { topics: ['alerts'] });
-    }
-  }, [alertsConnected, emitAlertNs]);
+    const handleAlertTriggered = (event) => {
+      const alert = event?.detail;
+      if (!alert) return;
+      setRealtimeAlerts((prev) => [alert, ...prev].slice(0, 50));
+    };
+    window.addEventListener('skyspy:alert:triggered', handleAlertTriggered);
+    return () => window.removeEventListener('skyspy:alert:triggered', handleAlertTriggered);
+  }, []);
 
-  // Track event listener unsubscribers to prevent stacking on reconnect
-  const alertListenersRef = useRef({ triggered: null, snapshot: null });
-
-  // Set up alert event listeners
+  // Seed with the recent-alert snapshot over the shared socket once connected.
   useEffect(() => {
-    // Always clean up previous listeners first to prevent stacking
-    if (alertListenersRef.current.triggered) {
-      alertListenersRef.current.triggered();
-      alertListenersRef.current.triggered = null;
-    }
-    if (alertListenersRef.current.snapshot) {
-      alertListenersRef.current.snapshot();
-      alertListenersRef.current.snapshot = null;
-    }
-
-    if (!alertsConnected) return;
-
-    const handleAlertTriggered = (data) => {
-      setRealtimeAlerts((prev) => [data, ...prev].slice(0, 50));
-    };
-
-    const handleAlertSnapshot = (data) => {
-      setRealtimeAlerts(data?.alerts || []);
-    };
-
-    alertListenersRef.current.triggered = onAlertEvent('alert:triggered', handleAlertTriggered);
-    alertListenersRef.current.snapshot = onAlertEvent('alert:snapshot', handleAlertSnapshot);
-
+    if (!wsRequest || !wsConnected) return undefined;
+    let cancelled = false;
+    Promise.resolve(wsRequest('alert-snapshot', {}))
+      .then((res) => {
+        if (cancelled || !Array.isArray(res?.alerts)) return;
+        // Keep anything that arrived live while the snapshot was in flight.
+        setRealtimeAlerts((prev) => {
+          const seen = new Set(prev.map((a) => a?.id).filter((id) => id != null));
+          const older = res.alerts.filter((a) => a?.id == null || !seen.has(a.id));
+          return [...prev, ...older].slice(0, 50);
+        });
+      })
+      .catch(() => {
+        // Snapshot is best-effort; live alerts still arrive via the window event.
+      });
     return () => {
-      if (alertListenersRef.current.triggered) {
-        alertListenersRef.current.triggered();
-        alertListenersRef.current.triggered = null;
-      }
-      if (alertListenersRef.current.snapshot) {
-        alertListenersRef.current.snapshot();
-        alertListenersRef.current.snapshot = null;
-      }
+      cancelled = true;
     };
-  }, [alertsConnected, onAlertEvent]);
+  }, [wsRequest, wsConnected]);
 
   // Keep wsRequestRef updated with current wsRequest
   useEffect(() => {
     wsRequestRef.current = wsRequest;
   }, [wsRequest]);
 
-  // Cleanup undo timeout on unmount
-  useEffect(() => {
-    return () => {
-      if (undoTimeoutRef.current) {
-        clearTimeout(undoTimeoutRef.current);
-      }
-    };
+  /**
+   * Run a still-pending (grace-period) delete right now. The user was already
+   * told the rule is deleted, so a pending delete must be FLUSHED — never
+   * dropped — when another delete starts or the screen unmounts.
+   */
+  const flushPendingDelete = useCallback(() => {
+    if (undoTimeoutRef.current) {
+      clearTimeout(undoTimeoutRef.current);
+      undoTimeoutRef.current = null;
+    }
+    const commit = pendingCommitRef.current;
+    pendingCommitRef.current = null;
+    if (commit) commit();
   }, []);
+
+  // Flush (not cancel) the pending delete on unmount
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      flushPendingDelete();
+    };
+  }, [flushPendingDelete]);
 
   // Handle delete with undo support
   const handleDelete = useCallback(
@@ -147,11 +141,9 @@ export function useAlertRules({ apiBase, wsRequest, wsConnected, onToast }) {
       const ruleIdToDelete = rule.id;
       const deleteTimestamp = Date.now();
 
-      // Clear any existing undo timeout first to prevent orphaned timeouts
-      if (undoTimeoutRef.current) {
-        clearTimeout(undoTimeoutRef.current);
-        undoTimeoutRef.current = null;
-      }
+      // A previous delete still inside its undo window is committed now; only
+      // the most recent delete stays undoable.
+      flushPendingDelete();
 
       setPendingDelete({
         rule,
@@ -160,7 +152,7 @@ export function useAlertRules({ apiBase, wsRequest, wsConnected, onToast }) {
 
       showToast(`Rule "${rule.name}" deleted. Click Undo to restore.`, 'warning');
 
-      undoTimeoutRef.current = setTimeout(async () => {
+      const commitDelete = async () => {
         try {
           // Use wsRequestRef.current to access the latest wsRequest (avoids stale closure)
           const currentWsRequest = wsRequestRef.current;
@@ -176,23 +168,34 @@ export function useAlertRules({ apiBase, wsRequest, wsConnected, onToast }) {
           if (result?.error) {
             throw new Error(result.error);
           }
-          showToast(`Rule "${rule.name}" permanently deleted`, 'success');
-          refetch();
+          if (mountedRef.current) {
+            showToast(`Rule "${rule.name}" permanently deleted`, 'success');
+            refetch();
+          }
         } catch (err) {
           console.error('Failed to delete rule:', err);
-          showToast('Failed to delete rule', 'error');
+          if (mountedRef.current) showToast('Failed to delete rule', 'error');
         } finally {
           // Only clear pendingDelete if it's still the same rule we started with
-          setPendingDelete((prev) => {
-            if (prev?.rule?.id === ruleIdToDelete && prev?.timestamp === deleteTimestamp) {
-              return null;
-            }
-            return prev;
-          });
+          if (mountedRef.current) {
+            setPendingDelete((prev) => {
+              if (prev?.rule?.id === ruleIdToDelete && prev?.timestamp === deleteTimestamp) {
+                return null;
+              }
+              return prev;
+            });
+          }
         }
+      };
+
+      pendingCommitRef.current = commitDelete;
+      undoTimeoutRef.current = setTimeout(() => {
+        undoTimeoutRef.current = null;
+        if (pendingCommitRef.current === commitDelete) pendingCommitRef.current = null;
+        commitDelete();
       }, UNDO_GRACE_PERIOD);
     },
-    [wsRequest, wsConnected, refetch, showToast]
+    [wsRequest, wsConnected, refetch, showToast, flushPendingDelete]
   );
 
   // Handle undo delete
@@ -201,6 +204,7 @@ export function useAlertRules({ apiBase, wsRequest, wsConnected, onToast }) {
       clearTimeout(undoTimeoutRef.current);
       undoTimeoutRef.current = null;
     }
+    pendingCommitRef.current = null;
     const ruleName = pendingDelete?.rule?.name || 'Rule';
     setPendingDelete(null);
     showToast(`"${ruleName}" restored`, 'success');

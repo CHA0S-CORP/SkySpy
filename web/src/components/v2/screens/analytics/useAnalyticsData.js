@@ -1,18 +1,9 @@
 import { useQuery } from '@tanstack/react-query';
+import { getJsonAuthed } from '../../../../lib/authedJson';
 
 export const RANGE_HOURS = { '1h': 1, '6h': 6, '24h': 24, '48h': 48, '7d': 168 };
 
-async function getJson(url, fallback) {
-  try {
-    const res = await fetch(url);
-    if (!res.ok) return fallback;
-    const ct = res.headers.get('content-type');
-    if (!ct || !ct.includes('application/json')) return fallback;
-    return await res.json();
-  } catch {
-    return fallback;
-  }
-}
+const getJson = (url, fallback) => getJsonAuthed(url, fallback);
 
 function milParam(military) {
   if (military === 'mil') return '&military=true';

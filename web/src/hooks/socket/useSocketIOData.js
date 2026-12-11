@@ -36,6 +36,13 @@ import {
   unregisterAircraftBatch,
 } from '../channels';
 
+// An aircraft not mentioned by the stream for this long is "quiet" (see the
+// stale-cleanup effect); past the hard limit it is evicted even while re-syncing.
+const STALE_THRESHOLD_MS = 60000;
+const STALE_HARD_LIMIT_MS = 180000;
+// Minimum spacing between snapshot re-sync requests.
+const RESYNC_MIN_INTERVAL_MS = 20000;
+
 /**
  * Socket.IO data stream hook for all real-time data.
  *
@@ -75,6 +82,34 @@ export function useSocketIOData(enabled, apiBase, topics = 'all') {
   const topicsRef = useRef(topics);
   const socketEmitRef = useRef(null);
   const handleMessageRef = useRef(null);
+  // Latest committed aircraft map, for handlers/timers that must not re-bind.
+  const aircraftRef = useRef(aircraft);
+  aircraftRef.current = aircraft;
+  const lastResyncRef = useRef(0);
+
+  /**
+   * Ask the server for an authoritative aircraft snapshot (throttled). Used to
+   * re-sync when the delta stream and client state have drifted apart.
+   * @returns {boolean} whether a request was sent (or one is recent enough)
+   */
+  const requestAircraftResync = useCallback(() => {
+    const now = Date.now();
+    if (now - lastResyncRef.current < RESYNC_MIN_INTERVAL_MS) return true;
+    const sent = socketEmitRef.current?.('request', {
+      type: 'aircraft-snapshot',
+      request_id: `resync-${now}`,
+      params: {},
+    });
+    if (sent) lastResyncRef.current = now;
+    return !!sent;
+  }, []);
+  const deltaOptionsRef = useRef(null);
+  if (!deltaOptionsRef.current) {
+    deltaOptionsRef.current = {
+      hasAircraft: (hex) => hex in aircraftRef.current,
+      onUnknownPartial: () => requestAircraftResync(),
+    };
+  }
 
   // Demo mode refs
   const demoTickRef = useRef(0);
@@ -111,7 +146,7 @@ export function useSocketIOData(enabled, apiBase, topics = 'all') {
       if (type === 'aircraft:snapshot') {
         processAircraftSnapshot(wrappedData, setAircraft, setStats);
       } else if (type === 'aircraft:update') {
-        processAircraftUpdate(wrappedData, setAircraft);
+        processAircraftUpdate(wrappedData, setAircraft, deltaOptionsRef.current);
       } else if (type === 'aircraft:new') {
         processAircraftNew(wrappedData, setAircraft);
       } else if (type === 'aircraft:remove') {
@@ -511,23 +546,35 @@ export function useSocketIOData(enabled, apiBase, topics = 'all') {
     };
   }, []);
 
-  // Stale aircraft cleanup - removes aircraft not updated in 60+ seconds
-  // This is a safety net in case backend removal events are missed
+  // Stale aircraft cleanup - a safety net in case backend removal events are
+  // missed. The delta stream only mentions aircraft whose tracked fields
+  // CHANGED, so "not mentioned for 60s" does not mean gone (parked or level
+  // Mode-S-only traffic is legitimately quiet). Quiet aircraft therefore trigger
+  // an authoritative snapshot re-sync (which drops the truly departed and
+  // refreshes the rest) and are only evicted locally when that isn't possible
+  // or they stay unconfirmed past the hard limit.
   useEffect(() => {
     if (!enabled) return;
 
-    const STALE_THRESHOLD_MS = 60000; // 60 seconds
     const CLEANUP_INTERVAL_MS = 10000; // Check every 10 seconds
 
     const cleanupStaleAircraft = () => {
       if (!mountedRef.current) return;
 
       const now = Date.now();
+      let anyQuiet = false;
+      Object.values(aircraftRef.current).forEach((ac) => {
+        if (ac._clientTimestamp && now - ac._clientTimestamp > STALE_THRESHOLD_MS) anyQuiet = true;
+      });
+      if (!anyQuiet) return;
+
+      const resyncing = requestAircraftResync();
+      const evictAfter = resyncing ? STALE_HARD_LIMIT_MS : STALE_THRESHOLD_MS;
+
       setAircraft((prev) => {
         const staleHexes = [];
         Object.entries(prev).forEach(([hex, ac]) => {
-          // Check if aircraft has a client timestamp and is stale
-          if (ac._clientTimestamp && now - ac._clientTimestamp > STALE_THRESHOLD_MS) {
+          if (ac._clientTimestamp && now - ac._clientTimestamp > evictAfter) {
             staleHexes.push(hex);
           }
         });
@@ -545,7 +592,7 @@ export function useSocketIOData(enabled, apiBase, topics = 'all') {
     return () => {
       clearInterval(cleanupIntervalId);
     };
-  }, [enabled]);
+  }, [enabled, requestAircraftResync]);
 
   // Demo mode for development
   useEffect(() => {

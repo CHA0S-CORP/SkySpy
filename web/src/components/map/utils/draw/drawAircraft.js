@@ -767,7 +767,13 @@ export function drawAllAircraft(ctx, geo, data) {
     if (showDataBlocks && !perfMode.skipDataBlocks && showThisDataBlock) {
       const callsign = ac.flight?.trim() || ac.hex;
       const speed = ac.gs ? `${Math.round(ac.gs)}` : '---';
-      const altitude = ac.alt ? `${Math.round(ac.alt / 100)}` : '---';
+      // alt may be a number, null, or the string "ground"
+      const altitude =
+        typeof ac.alt === 'number' && ac.alt !== 0
+          ? `${Math.round(ac.alt / 100)}`
+          : ac.alt === 'ground'
+            ? 'GND'
+            : '---';
       const heading = ac.track != null ? `${Math.round(ac.track)}\u00B0` : '---';
       const verticalSpeed =
         (ac.vr ?? ac.baro_rate) != null
@@ -792,7 +798,8 @@ export function drawAllAircraft(ctx, geo, data) {
         const compactParts = [];
         if (dataBlockConfig.showCallsign) compactParts.push(callsign);
         if (dataBlockConfig.showSpeed) compactParts.push(`${speed}kts`);
-        if (dataBlockConfig.showAltitude) compactParts.push(`FL${altitude}`);
+        if (dataBlockConfig.showAltitude)
+          compactParts.push(altitude === 'GND' ? altitude : `FL${altitude}`);
         if (dataBlockConfig.showHeading) compactParts.push(heading);
         if (dataBlockConfig.showVerticalSpeed && verticalSpeed) compactParts.push(verticalSpeed);
         if (dataBlockConfig.showAircraftType && aircraftType) compactParts.push(aircraftType);

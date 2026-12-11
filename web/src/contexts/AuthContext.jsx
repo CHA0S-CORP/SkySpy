@@ -19,6 +19,8 @@ import {
 } from 'react';
 import { getConfig } from '../utils/config';
 import {
+  ACCESS_TOKEN_KEY,
+  REFRESH_TOKEN_KEY,
   getStoredTokens,
   storeTokens,
   clearTokens,
@@ -27,6 +29,13 @@ import {
 } from './auth/tokenStorage';
 import { parseJwt, isTokenExpired } from './auth/jwtUtils';
 import { safeJson, createUserData, createDefaultConfig } from './auth/apiHelpers';
+import { refreshTokens, onAuthLost } from '../lib/tokenRefresh';
+import { queryClient } from '../providers/QueryProvider';
+
+// Largest delay setTimeout honours (larger values overflow and fire at once).
+const MAX_TIMER_MS = 2 ** 31 - 1;
+// Backoff for retrying a refresh that failed transiently (network / 5xx / 429).
+const RETRY_DELAYS_MS = [5000, 15000, 30000, 60000];
 
 const AuthContext = createContext(null);
 
@@ -37,11 +46,12 @@ export function AuthProvider({ children }) {
   const [error, setError] = useState(null);
 
   const refreshTimeoutRef = useRef(null);
-  const refreshInProgressRef = useRef(false);
-  const refreshPromiseRef = useRef(null);
+  const retryTimeoutRef = useRef(null);
+  const retryAttemptRef = useRef(0);
   const oidcPopupRef = useRef(null);
   const oidcCleanupRef = useRef(null);
   const refreshAccessTokenRef = useRef(null);
+  const restoreSessionRef = useRef(null);
   const apiBaseUrl = getConfig().apiBaseUrl;
 
   /**
@@ -82,71 +92,62 @@ export function AuthProvider({ children }) {
   const scheduleTokenRefresh = useCallback((token) => {
     if (refreshTimeoutRef.current) {
       clearTimeout(refreshTimeoutRef.current);
+      refreshTimeoutRef.current = null;
     }
 
     const payload = parseJwt(token);
     if (!payload || !payload.exp) return;
 
     const expiresAt = payload.exp * 1000;
-    const refreshIn = expiresAt - Date.now() - 30000;
+    // Delays above 2^31-1 ms overflow and fire immediately — clamp.
+    const refreshIn = Math.min(expiresAt - Date.now() - 30000, MAX_TIMER_MS);
 
     if (refreshIn > 0) {
       refreshTimeoutRef.current = setTimeout(() => {
-        refreshAccessToken();
+        refreshAccessTokenRef.current?.();
       }, refreshIn);
     }
   }, []);
 
   /**
-   * Refresh the access token (with race condition protection)
+   * Refresh the access token. Single-flight per tab and serialized across tabs
+   * (see lib/tokenRefresh). Only a rejection from the refresh endpoint itself
+   * ends the session; network errors, 5xx and 429 keep the tokens and retry
+   * with backoff, so a waking laptop or a restarting API doesn't strand the app
+   * on an expired bearer.
    */
   const refreshAccessToken = useCallback(async () => {
-    const { refreshToken } = getStoredTokens();
-    if (!refreshToken) return false;
+    const result = await refreshTokens();
 
-    if (refreshInProgressRef.current && refreshPromiseRef.current) {
-      return refreshPromiseRef.current;
+    if (result === 'ok') {
+      retryAttemptRef.current = 0;
+      if (retryTimeoutRef.current) {
+        clearTimeout(retryTimeoutRef.current);
+        retryTimeoutRef.current = null;
+      }
+      const { accessToken } = getStoredTokens();
+      if (accessToken) scheduleTokenRefresh(accessToken);
+      return true;
     }
 
-    refreshInProgressRef.current = true;
+    if (result === 'invalid') {
+      setUser(null);
+      setStatus('anonymous');
+      return false;
+    }
 
-    const doRefresh = async () => {
-      try {
-        const response = await fetch(`${apiBaseUrl}/api/v1/auth/refresh`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ refresh: refreshToken }),
-        });
+    if (result === 'error' && !retryTimeoutRef.current) {
+      const delay = RETRY_DELAYS_MS[Math.min(retryAttemptRef.current, RETRY_DELAYS_MS.length - 1)];
+      retryAttemptRef.current += 1;
+      retryTimeoutRef.current = setTimeout(async () => {
+        retryTimeoutRef.current = null;
+        const ok = await refreshAccessTokenRef.current?.();
+        if (ok) restoreSessionRef.current?.();
+      }, delay);
+    }
 
-        if (!response.ok) {
-          clearTokens();
-          setUser(null);
-          setStatus('anonymous');
-          return false;
-        }
-
-        const data = await safeJson(response);
-        if (!data) {
-          clearTokens();
-          setUser(null);
-          setStatus('anonymous');
-          return false;
-        }
-        storeTokens(data.access, data.refresh);
-        scheduleTokenRefresh(data.access);
-        return true;
-      } catch (err) {
-        console.error('Token refresh failed:', err);
-        return false;
-      } finally {
-        refreshInProgressRef.current = false;
-        refreshPromiseRef.current = null;
-      }
-    };
-
-    refreshPromiseRef.current = doRefresh();
-    return refreshPromiseRef.current;
-  }, [apiBaseUrl, scheduleTokenRefresh]);
+    return false;
+  }, [scheduleTokenRefresh]);
 
   // Keep ref in sync with refreshAccessToken
   useEffect(() => {
@@ -259,9 +260,15 @@ export function AuthProvider({ children }) {
    */
   const logout = useCallback(async () => {
     try {
-      const { refreshToken } = getStoredTokens();
-      await authFetch(`${apiBaseUrl}/api/v1/auth/logout`, {
+      // Plain fetch, no refresh-and-retry: a 401 retry would rotate the refresh
+      // token and then blacklist the OLD one, leaving the new one alive.
+      const { accessToken, refreshToken } = getStoredTokens();
+      await fetch(`${apiBaseUrl}/api/v1/auth/logout`, {
         method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        },
         body: JSON.stringify({ refresh: refreshToken }),
       });
     } catch (err) {
@@ -274,8 +281,24 @@ export function AuthProvider({ children }) {
 
     if (refreshTimeoutRef.current) {
       clearTimeout(refreshTimeoutRef.current);
+      refreshTimeoutRef.current = null;
     }
-  }, [apiBaseUrl, authFetch]);
+    if (retryTimeoutRef.current) {
+      clearTimeout(retryTimeoutRef.current);
+      retryTimeoutRef.current = null;
+    }
+
+    // Tear down everything that was established under the old identity: drop
+    // cached owner-scoped query data now, then reload so every Socket.IO
+    // connection (authenticated once, at connect) re-opens anonymously. Mirrors
+    // the reload after login.
+    try {
+      queryClient.clear();
+    } catch {
+      /* cache teardown is best-effort */
+    }
+    finishInteractiveLogin();
+  }, [apiBaseUrl, finishInteractiveLogin]);
 
   /**
    * Start OIDC login flow
@@ -357,7 +380,14 @@ export function AuthProvider({ children }) {
         const handleMessage = (event) => {
           if (isCleanedUp) return;
           // Validate origin to prevent malicious postMessage attacks
-          const expectedOrigin = new URL(apiBaseUrl).origin;
+          // apiBaseUrl is '' (same-origin) in the browser build, and
+          // `new URL('')` throws — resolve it against the page origin.
+          let expectedOrigin = window.location.origin;
+          try {
+            expectedOrigin = new URL(apiBaseUrl || '/', window.location.origin).origin;
+          } catch {
+            /* keep same-origin */
+          }
           if (event.origin !== expectedOrigin && event.origin !== window.location.origin) {
             return;
           }
@@ -532,10 +562,70 @@ export function AuthProvider({ children }) {
 
     return () => {
       if (refreshTimeoutRef.current) clearTimeout(refreshTimeoutRef.current);
+      if (retryTimeoutRef.current) clearTimeout(retryTimeoutRef.current);
       if (oidcCleanupRef.current) oidcCleanupRef.current();
       if (oidcPopupRef.current && !oidcPopupRef.current.closed) oidcPopupRef.current.close();
     };
   }, [fetchAuthConfig, fetchProfile, refreshAccessToken, scheduleTokenRefresh]);
+
+  // After a refresh that first failed transiently finally succeeds, bring the
+  // React state back in line with the (still valid) stored session.
+  const restoreSession = useCallback(async () => {
+    const storedUser = getStoredUser();
+    if (storedUser) {
+      setUser(storedUser);
+      setStatus('authenticated');
+      return;
+    }
+    const profile = await fetchProfile();
+    if (profile) setStatus('authenticated');
+  }, [fetchProfile]);
+
+  useEffect(() => {
+    restoreSessionRef.current = restoreSession;
+  }, [restoreSession]);
+
+  // Stay in sync with refreshes that happen outside this provider: the API
+  // client's own 401 handling (lib/tokenRefresh), and other tabs.
+  useEffect(() => {
+    const offLost = onAuthLost(() => {
+      if (refreshTimeoutRef.current) clearTimeout(refreshTimeoutRef.current);
+      refreshTimeoutRef.current = null;
+      setUser(null);
+      setStatus('anonymous');
+    });
+
+    const onStorage = (e) => {
+      if (e.key === ACCESS_TOKEN_KEY && e.newValue) {
+        // Another tab rotated the pair — follow its expiry instead of racing it.
+        scheduleTokenRefresh(e.newValue);
+      } else if (e.key === REFRESH_TOKEN_KEY && !e.newValue) {
+        // Signed out (or session rejected) in another tab.
+        if (refreshTimeoutRef.current) clearTimeout(refreshTimeoutRef.current);
+        refreshTimeoutRef.current = null;
+        setUser(null);
+        setStatus((s) => (s === 'loading' ? s : 'anonymous'));
+      }
+    };
+
+    // Network came back: don't wait out the backoff if the token already lapsed.
+    const onOnline = () => {
+      const { accessToken, refreshToken } = getStoredTokens();
+      if (refreshToken && isTokenExpired(accessToken)) {
+        refreshAccessTokenRef.current?.().then((ok) => {
+          if (ok) restoreSessionRef.current?.();
+        });
+      }
+    };
+
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('online', onOnline);
+    return () => {
+      offLost();
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [scheduleTokenRefresh]);
 
   const clearError = useCallback(() => setError(null), []);
 

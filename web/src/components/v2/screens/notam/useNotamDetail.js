@@ -1,7 +1,8 @@
 import { useQuery } from '@tanstack/react-query';
+import { authFetch } from '../../../../lib/tokenRefresh';
 
 async function getJson(url) {
-  const res = await fetch(url);
+  const res = await authFetch(url);
   if (!res.ok) return null;
   const ct = res.headers.get('content-type');
   if (!ct || !ct.includes('application/json')) return null;

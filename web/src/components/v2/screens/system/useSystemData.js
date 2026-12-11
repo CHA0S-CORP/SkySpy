@@ -1,10 +1,15 @@
 import { useQuery } from '@tanstack/react-query';
+import { authFetch } from '../../../../lib/tokenRefresh';
+import { postAuthed } from '../../../../lib/authedJson';
 
 const REFETCH_MS = 15000;
 
+// Bearer attached (and refreshed on 401) by authFetch. Denials are NOT toasted
+// here: the System screen is public and intentionally renders whatever subset
+// an anonymous visitor may see (failed endpoints resolve to null).
 async function getJson(url) {
   try {
-    const res = await fetch(url);
+    const res = await authFetch(url);
     if (!res.ok) return null;
     const ct = res.headers.get('content-type');
     if (!ct || !ct.includes('application/json')) return null;
@@ -53,8 +58,8 @@ export function useSystemData(apiBase) {
 /** POST helper for the Test/Start actions (trailing slash required by DRF router). */
 export async function postAction(url) {
   try {
-    const res = await fetch(url, { method: 'POST' });
-    if (!res.ok) return null;
+    const res = await postAuthed(url);
+    if (!res || !res.ok) return null;
     const ct = res.headers.get('content-type');
     if (!ct || !ct.includes('application/json')) return null;
     return await res.json();

@@ -81,7 +81,7 @@ export function useLeafletMap({
         iconSize: [12, 12],
         iconAnchor: [6, 6],
       });
-      feederMarkerRef.current = L.marker(center, { icon: feederIcon })
+      feederMarkerRef.current = L.marker([feederLat, feederLon], { icon: feederIcon })
         .addTo(leafletMapRef.current)
         .bindTooltip('Feeder Location', { permanent: false });
 
@@ -129,15 +129,6 @@ export function useLeafletMap({
       }, 100);
     }
 
-    const tilePane = leafletMapRef.current.getPane('tilePane');
-    if (tilePane) {
-      if (config.mapDarkMode) {
-        tilePane.classList.add('dark-tiles');
-      } else {
-        tilePane.classList.remove('dark-tiles');
-      }
-    }
-
     return () => {
       // Clean up viewport update timeout
       if (viewportUpdateTimeoutRef.current) {
@@ -154,7 +145,25 @@ export function useLeafletMap({
         feederMarkerRef.current = null;
       }
     };
+  }, [config.mapMode]);
+
+  // Dark-mode tile styling. Own effect (declared after map setup so the map
+  // exists) so toggling dark mode doesn't tear down and recreate the whole map.
+  useEffect(() => {
+    if (config.mapMode !== 'map' || !leafletMapRef.current) return;
+    const tilePane = leafletMapRef.current.getPane('tilePane');
+    if (tilePane) {
+      tilePane.classList.toggle('dark-tiles', !!config.mapDarkMode);
+    }
   }, [config.mapMode, config.mapDarkMode]);
+
+  // Keep the feeder marker on the feeder location (it can arrive after the map
+  // is created, and is independent of the URL-provided initial center).
+  useEffect(() => {
+    if (!feederMarkerRef.current) return;
+    if (!Number.isFinite(feederLat) || !Number.isFinite(feederLon)) return;
+    feederMarkerRef.current.setLatLng([feederLat, feederLon]);
+  }, [config.mapMode, feederLat, feederLon]);
 
   // Leaflet marker creation/removal (runs when aircraft list changes)
   useEffect(() => {

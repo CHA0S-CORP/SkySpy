@@ -2,6 +2,14 @@ import { useMemo } from 'react';
 
 import { useApi } from './useApi';
 
+const POINT_STEP_DEG = 0.1;
+const ALT_STEP_FT = 1000;
+
+/** Round `v` to the nearest multiple of `step` (normalising -0 to 0). */
+function quantize(v, step) {
+  return Math.round(v / step) * step + 0;
+}
+
 /**
  * Poll the backend turbulence assessment for a single point (lat/lon/alt).
  *
@@ -32,12 +40,25 @@ export function usePointTurbulence({
   // With no point and feederDefault, hit the param-less endpoint — the backend
   // assesses the receiver location (handy when the frontend feeder coords are
   // stripped, e.g. anonymous sessions).
-  const endpoint = hasPoint
-    ? `/api/v1/aviation/turbulence?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}` +
-      (altitudeFt != null ? `&alt=${Math.round(altitudeFt)}` : '')
-    : '/api/v1/aviation/turbulence';
-
+  //
+  // The point is QUANTISED (0.1° ≈ 6 nm, 1000 ft): useApi refetches whenever the
+  // endpoint string changes, so feeding it a live aircraft position verbatim
+  // fired a request per position update (blowing the shared weather throttle
+  // and aborting every in-flight response). The assessment sources (G-AIRMET
+  // polygons, PIREPs within ~150 nm, winds aloft) don't resolve finer than this.
   const shouldPoll = enabled && (hasPoint || feederDefault);
+  let endpoint = null;
+  if (shouldPoll) {
+    endpoint = hasPoint
+      ? `/api/v1/aviation/turbulence?lat=${quantize(lat, POINT_STEP_DEG).toFixed(1)}` +
+        `&lon=${quantize(lon, POINT_STEP_DEG).toFixed(1)}` +
+        (typeof altitudeFt === 'number' && Number.isFinite(altitudeFt)
+          ? `&alt=${quantize(altitudeFt, ALT_STEP_FT)}`
+          : '')
+      : '/api/v1/aviation/turbulence';
+  }
+
+  // No point and no feeder default (or disabled) → null endpoint → no request.
   const { data, loading, error } = useApi(endpoint, shouldPoll ? interval : null, apiBase);
 
   return useMemo(() => {
