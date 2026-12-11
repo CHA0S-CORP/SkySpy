@@ -19,24 +19,32 @@ from skyspy.models.auth import ALL_PERMISSIONS, DEFAULT_ROLES, Role, SkyspyUser,
 
 @pytest.fixture
 def superadmin_role(db):
-    return Role.objects.create(
+    # update_or_create: the default roles are seeded by migration, so a plain
+    # create() collides with the unique name on a migrated database.
+    role, _ = Role.objects.update_or_create(
         name="superadmin",
-        display_name="Super Admin",
-        permissions=list(ALL_PERMISSIONS),
-        is_system=True,
-        priority=100,
+        defaults={
+            "display_name": "Super Admin",
+            "permissions": list(ALL_PERMISSIONS),
+            "is_system": True,
+            "priority": 100,
+        },
     )
+    return role
 
 
 @pytest.fixture
 def admin_role(db):
-    return Role.objects.create(
+    role, _ = Role.objects.update_or_create(
         name="admin",
-        display_name="Admin",
-        permissions=list(DEFAULT_ROLES["admin"]["permissions"]),
-        is_system=True,
-        priority=40,
+        defaults={
+            "display_name": "Admin",
+            "permissions": list(DEFAULT_ROLES["admin"]["permissions"]),
+            "is_system": True,
+            "priority": 40,
+        },
     )
+    return role
 
 
 @pytest.fixture

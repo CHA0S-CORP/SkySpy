@@ -70,9 +70,7 @@ def _bench_once(model_id: str, concurrency: int) -> dict:
         os.path.basename(result_path),
     ]
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, check=False, timeout=config.BENCH_TIMEOUT_S
-        )
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=config.BENCH_TIMEOUT_S)
     except subprocess.TimeoutExpired as exc:
         # A bench that hangs (server stalls under concurrency / KV pressure) must
         # fail THIS trial, not crash the whole study — TimeoutExpired isn't a

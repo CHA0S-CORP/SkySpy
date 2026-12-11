@@ -280,10 +280,9 @@ class CircuitBreaker:
                 # Require multiple successes before closing
                 if self._success_count >= 2:
                     self._transition_to(CircuitState.CLOSED)
-            elif self._state == CircuitState.CLOSED:
+            elif self._state == CircuitState.CLOSED and self._failure_count > 0:
                 # Gradual recovery of failure count
-                if self._failure_count > 0:
-                    self._failure_count = max(0, self._failure_count - 1)
+                self._failure_count = max(0, self._failure_count - 1)
 
     def record_failure(
         self,

@@ -29,7 +29,7 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
-  GO_VERSION: '1.24.13'
+  GO_VERSION: '1.26.12'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -703,7 +703,7 @@ jobs:
 
   test-e2e:
     name: E2E Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Playwright has no chromium build for ubuntu 26.04 yet
     needs: [detect-changes, test-python-integration, build-frontend]
     if: |
       always() &&

@@ -13,6 +13,11 @@ exclude = [
     "dist",
 ]
 
+[tool.ruff.format]
+# Newer ruff releases also format Python code blocks inside Markdown. The docs
+# carry illustrative snippets that are not meant to be reflowed.
+exclude = ["*.md"]
+
 [tool.ruff.lint]
 select = [
     "E",      # pycodestyle errors
