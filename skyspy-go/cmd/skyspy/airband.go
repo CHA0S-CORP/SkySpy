@@ -14,7 +14,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/skyspy/skyspy-go/internal/airband"
-	"github.com/skyspy/skyspy-go/internal/auth"
 	"github.com/skyspy/skyspy-go/internal/config"
 	"github.com/spf13/cobra"
 )
@@ -76,12 +75,7 @@ func runAirband(cmd *cobra.Command, args []string) error {
 	}
 
 	// Apply persistent flag overrides
-	if host != "" {
-		cfg.Connection.Host = host
-	}
-	if port != 0 {
-		cfg.Connection.Port = port
-	}
+	applyConnectionFlags(cmd, cfg)
 
 	// Apply airband-specific overrides (CLI flags > env vars > config defaults)
 	ab := &cfg.Airband
@@ -144,15 +138,16 @@ func runAirband(cmd *cobra.Command, args []string) error {
 	// Auth
 	var authProvider airband.AuthProvider
 	if !airbandDryRun {
-		authMgr, err := auth.NewManager(cfg.Connection.Host, cfg.Connection.Port)
+		authMgr, err := newAuthManager(cfg)
 		if err != nil {
 			logger.Warn("could not connect to server for auth check", "err", err)
 		}
-		if authMgr != nil {
-			if apiKey != "" {
-				authMgr.SetAPIKey(apiKey)
-			}
+		// Only attach credentials when we have some: an auth provider
+		// that can only fail would block every upload to a public server.
+		if authMgr != nil && authMgr.IsAuthenticated() {
 			authProvider = authMgr.GetAuthHeader
+		} else if authMgr != nil && authMgr.RequiresAuth() {
+			return errAuthRequired
 		}
 	}
 
@@ -178,6 +173,7 @@ func runAirband(cmd *cobra.Command, args []string) error {
 		metrics,
 		logger,
 	)
+	uploader.SetTLS(cfg.Connection.TLS)
 
 	// Failed queue
 	failedQueue := airband.NewFailedQueue(ab.RecordingsDir, logger)
@@ -207,6 +203,7 @@ func runAirband(cmd *cobra.Command, args []string) error {
 		"dir", ab.RecordingsDir,
 		"host", cfg.Connection.Host,
 		"port", cfg.Connection.Port,
+		"tls", cfg.Connection.TLS,
 		"freq_map_size", chanMap.Size(),
 		"dry_run", airbandDryRun,
 	)

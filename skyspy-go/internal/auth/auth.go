@@ -2,11 +2,9 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +16,10 @@ const (
 	authTypeOIDC   = "oidc"
 	authTypeAPIKey = "api_key"
 	authTypeNone   = "none"
+
+	// fallbackTokenLifetime is assumed for access tokens whose expiry can't
+	// be read from a JWT "exp" claim.
+	fallbackTokenLifetime = 5 * time.Minute
 )
 
 // Manager handles authentication for the CLI
@@ -31,9 +33,25 @@ type Manager struct {
 	mu         sync.RWMutex
 }
 
-// NewManager creates a new authentication manager
+// NewManager creates a new authentication manager for a plain-HTTP server
 func NewManager(host string, port int) (*Manager, error) {
-	baseURL := fmt.Sprintf("http://%s:%d", host, port)
+	return NewManagerWithTLS(host, port, false)
+}
+
+// BaseURL builds the server base URL; useTLS selects https (certificates are
+// always verified).
+func BaseURL(host string, port int, useTLS bool) string {
+	scheme := "http"
+	if useTLS {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s:%d", scheme, host, port)
+}
+
+// NewManagerWithTLS creates a new authentication manager; useTLS selects
+// https:// for every API call.
+func NewManagerWithTLS(host string, port int, useTLS bool) (*Manager, error) {
+	baseURL := BaseURL(host, port, useTLS)
 	hostKey := fmt.Sprintf("%s:%d", host, port)
 
 	// Fetch auth configuration
@@ -118,77 +136,67 @@ func (m *Manager) GetUsername() string {
 	return ""
 }
 
-// Login initiates the login flow
+// ErrOIDCLoginUnsupported is returned when the server only offers OIDC/SSO
+// sign-in. The server's OIDC flow is browser-session bound (it always
+// redirects to its own callback and keeps the state in a session cookie), so
+// a CLI cannot complete it.
+var ErrOIDCLoginUnsupported = errors.New(
+	"OIDC/SSO login is not available from the CLI: the server's OIDC flow only works in a browser session. " +
+		"Create an API key in the web UI and pass it with --api-key (or SKYSPY_API_KEY)")
+
+// ErrPasswordRequired is returned by Login when the server offers local
+// username/password login; use LoginWithPassword.
+var ErrPasswordRequired = errors.New("username and password are required for local login")
+
+// Login reports how to authenticate. It never blocks: there is no
+// non-interactive flow it can run by itself. Callers that have credentials
+// use LoginWithPassword; API keys need no login step.
 func (m *Manager) Login(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !m.config.AuthEnabled {
 		return fmt.Errorf("server does not require authentication")
 	}
-
-	if m.config.OIDCEnabled {
-		return m.loginOIDC(ctx)
-	}
-
 	if m.config.LocalAuthEnabled {
-		return fmt.Errorf("local authentication not supported in CLI - use OIDC or API key")
+		return ErrPasswordRequired
 	}
-
+	if m.config.OIDCEnabled {
+		return ErrOIDCLoginUnsupported
+	}
 	return fmt.Errorf("no supported authentication method available")
 }
 
-// loginOIDC performs OIDC authentication flow
-func (m *Manager) loginOIDC(ctx context.Context) error {
-	// Start callback server
-	callbackServer, err := NewCallbackServer()
-	if err != nil {
-		return fmt.Errorf("failed to start callback server: %w", err)
+// LoginWithPassword signs in with a local username/password
+// (POST /api/v1/auth/login) and stores the resulting tokens.
+func (m *Manager) LoginWithPassword(ctx context.Context, username, password string) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	defer func() { _ = callbackServer.Stop() }()
-
-	err = callbackServer.Start()
-	if err != nil {
-		return fmt.Errorf("failed to start callback server: %w", err)
-	}
-
-	// Get OIDC authorization URL
-	redirectURI := callbackServer.RedirectURI()
-	authResp, err := GetOIDCAuthorizationURL(m.baseURL, redirectURI)
-	if err != nil {
-		return fmt.Errorf("failed to get authorization URL: %w", err)
-	}
-
-	// Open browser
-	fmt.Printf("Opening browser for authentication...\n")
-	if CanOpenBrowser() {
-		if browserErr := OpenBrowser(authResp.AuthorizationURL); browserErr != nil {
-			fmt.Printf("Could not open browser automatically.\n")
-			fmt.Printf("Please open this URL in your browser:\n\n%s\n\n", authResp.AuthorizationURL)
+	if !m.config.LocalAuthEnabled {
+		if m.config.OIDCEnabled {
+			return ErrOIDCLoginUnsupported
 		}
-	} else {
-		fmt.Printf("Please open this URL in your browser:\n\n%s\n\n", authResp.AuthorizationURL)
+		return fmt.Errorf("server does not offer username/password login")
+	}
+	if username == "" || password == "" {
+		return ErrPasswordRequired
 	}
 
-	// Wait for callback
-	fmt.Printf("Waiting for authentication (timeout: 5 minutes)...\n")
-	result, err := callbackServer.WaitForCallback(ctx, 5*time.Minute)
+	tokenResp, err := LoginWithPassword(m.baseURL, username, password)
 	if err != nil {
 		return err
 	}
 
-	// Verify the returned state matches the one we were issued (CSRF protection).
-	// Compare unconditionally (fail closed): the callback state must equal exactly
-	// what the authorize step issued, so a server that omits state can't silently
-	// disable the CSRF check by returning an empty/attacker-supplied value.
-	if result.State != authResp.State {
-		return fmt.Errorf("OIDC state mismatch: expected %q, got %q", authResp.State, result.State)
+	tokens := &TokenSet{
+		AccessToken:  tokenResp.AccessToken,
+		RefreshToken: tokenResp.RefreshToken,
+		ExpiresAt:    accessTokenExpiry(tokenResp.AccessToken),
+		TokenType:    "Bearer",
+		Host:         m.host,
+		Username:     username,
 	}
 
-	// Exchange code for tokens via the API callback endpoint
-	tokens, err := m.exchangeCodeForTokens(result.Code, result.State, redirectURI)
-	if err != nil {
-		return fmt.Errorf("failed to exchange code for tokens: %w", err)
-	}
-
-	// Store tokens
 	m.mu.Lock()
 	m.tokens = tokens
 	m.mu.Unlock()
@@ -196,130 +204,17 @@ func (m *Manager) loginOIDC(ctx context.Context) error {
 	if err := m.tokenStore.Save(m.host, tokens); err != nil {
 		return fmt.Errorf("failed to save tokens: %w", err)
 	}
-
 	return nil
 }
 
-// exchangeCodeForTokens exchanges the authorization code for tokens
-func (m *Manager) exchangeCodeForTokens(code, state, redirectURI string) (*TokenSet, error) {
-	// Call the API's callback endpoint to exchange the code
-	// The API handles the actual token exchange with the OIDC provider
-	callbackURL := fmt.Sprintf("%s/api/v1/auth/oidc/callback?code=%s&state=%s&redirect_uri=%s&cli=true",
-		m.baseURL,
-		url.QueryEscape(code),
-		url.QueryEscape(state),
-		url.QueryEscape(redirectURI))
-
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			// Don't follow redirects - we want the JSON response
-			return http.ErrUseLastResponse
-		},
+// accessTokenExpiry derives the expiry from the JWT "exp" claim. If the token
+// is opaque, assume a short lifetime so it is refreshed rather than trusted
+// past its real expiry.
+func accessTokenExpiry(accessToken string) time.Time {
+	if exp, ok := TokenExpiry(accessToken); ok {
+		return exp
 	}
-
-	resp, err := client.Get(callbackURL)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	// The API might return tokens directly or in a different format
-	// Try to parse the response
-	if resp.StatusCode == http.StatusOK {
-		var tokenResp struct {
-			AccessToken  string `json:"access_token"`
-			RefreshToken string `json:"refresh_token"`
-			ExpiresIn    int    `json:"expires_in"`
-			TokenType    string `json:"token_type"`
-		}
-
-		if err := decodeJSON(resp.Body, &tokenResp); err != nil {
-			return nil, fmt.Errorf("failed to parse token response: %w", err)
-		}
-
-		expiresAt := time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
-		if tokenResp.ExpiresIn == 0 {
-			expiresAt = time.Now().Add(60 * time.Minute) // Default 60 min
-		}
-
-		tokens := &TokenSet{
-			AccessToken:  tokenResp.AccessToken,
-			RefreshToken: tokenResp.RefreshToken,
-			ExpiresAt:    expiresAt,
-			TokenType:    tokenResp.TokenType,
-			Host:         m.host,
-		}
-
-		// Fetch user profile to get username
-		if profile, err := FetchUserProfile(m.baseURL, tokens.AccessToken); err == nil {
-			tokens.Username = profile.Username
-			if tokens.Username == "" {
-				tokens.Username = profile.Email
-			}
-		}
-
-		return tokens, nil
-	}
-
-	// Handle redirect response (API might redirect with tokens in URL)
-	if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect {
-		location := resp.Header.Get("Location")
-		if location != "" {
-			// Parse tokens from redirect URL
-			return m.parseTokensFromRedirect(location)
-		}
-	}
-
-	return nil, fmt.Errorf("unexpected response status: %d", resp.StatusCode)
-}
-
-// parseTokensFromRedirect extracts tokens from a redirect URL
-func (m *Manager) parseTokensFromRedirect(redirectURL string) (*TokenSet, error) {
-	parsed, err := url.Parse(redirectURL)
-	if err != nil {
-		return nil, err
-	}
-
-	// Check fragment (for implicit flow) or query params
-	values := parsed.Query()
-	if parsed.Fragment != "" {
-		fragmentValues, err := url.ParseQuery(parsed.Fragment)
-		if err == nil {
-			for k, v := range fragmentValues {
-				values[k] = v
-			}
-		}
-	}
-
-	accessToken := values.Get("access_token")
-	if accessToken == "" {
-		return nil, fmt.Errorf("no access token in redirect")
-	}
-
-	refreshToken := values.Get("refresh_token")
-	expiresIn := 3600 // Default 1 hour
-	if exp := values.Get("expires_in"); exp != "" {
-		_, _ = fmt.Sscanf(exp, "%d", &expiresIn)
-	}
-
-	tokens := &TokenSet{
-		AccessToken:  accessToken,
-		RefreshToken: refreshToken,
-		ExpiresAt:    time.Now().Add(time.Duration(expiresIn) * time.Second),
-		TokenType:    values.Get("token_type"),
-		Host:         m.host,
-	}
-
-	// Fetch user profile
-	if profile, err := FetchUserProfile(m.baseURL, tokens.AccessToken); err == nil {
-		tokens.Username = profile.Username
-		if tokens.Username == "" {
-			tokens.Username = profile.Email
-		}
-	}
-
-	return tokens, nil
+	return time.Now().Add(fallbackTokenLifetime)
 }
 
 // GetAccessToken returns a valid access token, refreshing if needed
@@ -388,16 +283,13 @@ func (m *Manager) refreshTokenLocked() error {
 		m.tokens.RefreshToken = tokenResp.RefreshToken
 	}
 
-	expiresAt := time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
-	if tokenResp.ExpiresIn == 0 {
-		expiresAt = time.Now().Add(60 * time.Minute)
-	}
-	m.tokens.ExpiresAt = expiresAt
+	m.tokens.ExpiresAt = accessTokenExpiry(tokenResp.AccessToken)
 
 	// Save updated tokens
 	if err := m.tokenStore.Save(m.host, m.tokens); err != nil {
-		// Log but don't fail
-		fmt.Printf("Warning: failed to save refreshed tokens: %v\n", err)
+		// Warn but don't fail. The server rotates refresh tokens, so an
+		// unsaved one means the next run has to log in again.
+		fmt.Fprintf(os.Stderr, "Warning: failed to save refreshed tokens: %v\n", err)
 	}
 
 	return nil
@@ -441,11 +333,6 @@ func (m *Manager) GetTokenInfo() map[string]interface{} {
 	}
 
 	return info
-}
-
-// Helper to decode JSON
-func decodeJSON(r io.Reader, v interface{}) error {
-	return json.NewDecoder(r).Decode(v)
 }
 
 func minInt(a, b int) int {

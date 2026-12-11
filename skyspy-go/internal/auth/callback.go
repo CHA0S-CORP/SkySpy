@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"fmt"
+	"html"
 	"net"
 	"net/http"
 	"sync"
@@ -302,5 +303,5 @@ func (s *CallbackServer) renderError(w http.ResponseWriter, errorMsg string) {
         <p style="margin-top: 20px;">Please close this window and try again.</p>
     </div>
 </body>
-</html>`, errorMsg)
+</html>`, html.EscapeString(errorMsg))
 }

@@ -81,6 +81,7 @@ type Model struct {
 	viewMode         ViewMode
 	notification     string
 	notificationTime float64
+	lastConnError    string // last connection error shown to the user
 	width, height    int
 	lastRenderedView string
 
@@ -112,63 +113,7 @@ type Model struct {
 
 // NewModel creates a new application model
 func NewModel(cfg *config.Config) *Model {
-	t := theme.Get(cfg.Display.Theme)
-
-	// Initialize overlay manager and load configured overlays
-	overlayMgr := geo.NewOverlayManager()
-	for _, ov := range cfg.Overlays.Overlays {
-		if ov.Path != "" {
-			if overlay, err := geo.LoadOverlay(ov.Path); err == nil {
-				overlay.Enabled = ov.Enabled
-				if ov.Color != nil {
-					overlay.Color = *ov.Color
-				}
-				overlayMgr.AddOverlay(overlay, ov.Key)
-			}
-		}
-	}
-
-	rangeOptions := []int{25, 50, 100, 200, 400}
-	rangeIdx := 2 // Default to 100nm
-	maxRange := float64(cfg.Radar.DefaultRange)
-	for i, r := range rangeOptions {
-		if r >= cfg.Radar.DefaultRange {
-			rangeIdx = i
-			maxRange = float64(r)
-			break
-		}
-	}
-
-	spectrumBins := 24
-	analyzer := spectrum.NewAnalyzer()
-
-	return &Model{
-		aircraft:         make(map[string]*radar.Target),
-		sortedTargets:    []string{},
-		acarsMessages:    make([]ACARSMessage, 0, 100),
-		rangeIdx:         rangeIdx,
-		rangeOptions:     rangeOptions,
-		maxRange:         maxRange,
-		targetRange:      maxRange,
-		sweepAngle:       0,
-		blink:            false,
-		frame:            0,
-		spinners:         []string{"◐", "◓", "◑", "◒"},
-		vuLeft:           0,
-		vuRight:          0,
-		spectrum:         make([]float64, spectrumBins),
-		spectrumPeaks:    make([]float64, spectrumBins),
-		spectrumAnalyzer: analyzer,
-		viewMode:         ViewRadar,
-		config:           cfg,
-		theme:            t,
-		overlayManager:   overlayMgr,
-		trailTracker:     trails.NewTrailTracker(),
-		alertPlayer:      audio.NewAlertPlayer(&cfg.Audio),
-		alertedAircraft:  make(map[string]bool),
-		alertState:       NewAlertState(cfg),
-		wsClient:         ws.NewClient(cfg.Connection.Host, cfg.Connection.Port, cfg.Connection.ReconnectDelay),
-	}
+	return NewModelWithAuth(cfg, nil)
 }
 
 // NewModelWithAuth creates a new application model with authentication support
@@ -212,6 +157,7 @@ func NewModelWithAuth(cfg *config.Config, authMgr *auth.Manager) *Model {
 	} else {
 		wsClient = ws.NewClient(cfg.Connection.Host, cfg.Connection.Port, cfg.Connection.ReconnectDelay)
 	}
+	wsClient.SetSecure(cfg.Connection.TLS)
 
 	spectrumBins := 24
 	analyzer := spectrum.NewAnalyzer()
@@ -315,6 +261,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleKey(msg)
 
 	case tickMsg:
+		m.reportConnectionError()
 		return m.handleTick()
 
 	case aircraftMsg:
@@ -903,6 +850,24 @@ func (m *Model) saveOverlays() {
 		}
 	}
 	_ = config.Save(m.config)
+}
+
+// reportConnectionError shows a notification when the server connection
+// fails for a new reason (server unreachable, credentials rejected, login
+// expired, ...), so an OFFLINE indicator is never the only clue.
+func (m *Model) reportConnectionError() {
+	if m.wsClient == nil {
+		return
+	}
+	err := m.wsClient.LastError()
+	if err == nil {
+		m.lastConnError = ""
+		return
+	}
+	if msg := err.Error(); msg != m.lastConnError {
+		m.lastConnError = msg
+		m.notify("Connection: " + msg)
+	}
 }
 
 // IsConnected returns true if connected to server

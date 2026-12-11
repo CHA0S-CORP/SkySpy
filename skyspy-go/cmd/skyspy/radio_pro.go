@@ -54,12 +54,16 @@ func runRadioPro(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Apply command line overrides from persistent flags
-	if host != "" {
-		cfg.Connection.Host = host
-	}
-	if port != 0 {
-		cfg.Connection.Port = port
+	// Apply command line overrides from persistent flags (session only -
+	// not written back to settings.json)
+	cfg.BeginSessionOverrides()
+	applyConnectionFlags(cmd, cfg)
+	cfg.EndSessionOverrides()
+
+	// Authentication (--api-key / SKYSPY_API_KEY / stored login)
+	authProvider, err := radioAuthProvider(cfg)
+	if err != nil {
+		return err
 	}
 
 	// Show startup banner
@@ -80,10 +84,10 @@ func runRadioPro(cmd *cobra.Command, args []string) error {
 	fmt.Println("")
 	fmt.Print("\033[0m")
 
-	fmt.Printf("  Connecting to %s:%d...\n\n", cfg.Connection.Host, cfg.Connection.Port)
+	fmt.Printf("  Connecting to %s...\n\n", serverURL(cfg))
 
 	// Create radio model in pro mode
-	model := radio.NewModel(cfg, radio.ModePro)
+	model := radio.NewModelWithAuth(cfg, radio.ModePro, authProvider)
 	model.ScanMode = radioProScanMode
 	model.FilterFrequency = radioProFrequency
 

@@ -171,11 +171,15 @@ func ParseShapefile(path string) (*GeoOverlay, error) {
 			props = make(map[string]interface{})
 		}
 
-		feature, err := parseShapeRecord(recordData, shapeType, header.ShapeType)
-		if err == nil && feature != nil {
-			feature.Name = featureName
-			feature.Properties = props
-			overlay.Features = append(overlay.Features, *feature)
+		// One record can yield several features (a multi-part polyline is a
+		// set of separate lines); they all share the record's attributes.
+		features, err := parseShapeFeatures(recordData, shapeType, header.ShapeType)
+		if err == nil {
+			for _, feature := range features {
+				feature.Name = featureName
+				feature.Properties = props
+				overlay.Features = append(overlay.Features, *feature)
+			}
 		}
 
 		recordIndex++
@@ -255,6 +259,20 @@ func parseShapeRecord(data []byte, shapeType, fileShapeType int32) (*GeoFeature,
 	}
 }
 
+// parseShapeFeatures parses a shape record into one feature per drawable
+// part.
+func parseShapeFeatures(data []byte, shapeType, fileShapeType int32) ([]*GeoFeature, error) {
+	switch shapeType {
+	case shapePolyLine, shapePolyLineM, shapePolyLineZ:
+		return parsePolyLineParts(data)
+	}
+	feature, err := parseShapeRecord(data, shapeType, fileShapeType)
+	if err != nil || feature == nil {
+		return nil, err
+	}
+	return []*GeoFeature{feature}, nil
+}
+
 // parsePoint parses a Point shape (type 1, 11, 21)
 func parsePoint(data []byte) (*GeoFeature, error) {
 	// Point: ShapeType (4 bytes) + X (8 bytes) + Y (8 bytes)
@@ -273,17 +291,28 @@ func parsePoint(data []byte) (*GeoFeature, error) {
 	}, nil
 }
 
-// parsePolyLine parses a PolyLine shape (type 3, 13, 23)
+// parsePolyLine parses a PolyLine shape (type 3, 13, 23) and returns its
+// first part. Use parsePolyLineParts to get every part.
 func parsePolyLine(data []byte) (*GeoFeature, error) {
-	// PolyLine header:
-	// ShapeType (4) + BBox (32) + NumParts (4) + NumPoints (4) = 44 bytes minimum
+	features, err := parsePolyLineParts(data)
+	if err != nil || len(features) == 0 {
+		return nil, err
+	}
+	return features[0], nil
+}
+
+// parsePolyLineParts parses a PolyLine shape into one line feature per part.
+// The parts of a polyline are independent lines (e.g. the separate stretches
+// of a coastline); joining them into a single point list would draw a bogus
+// segment from the end of each part to the start of the next.
+func parsePolyLineParts(data []byte) ([]*GeoFeature, error) {
+	// PolyLine: ShapeType (4) + BBox (32) + NumParts (4) + NumPoints (4) = 44 bytes minimum
 	if len(data) < 44 {
 		return nil, fmt.Errorf("polyline record too short: %d bytes", len(data))
 	}
 
-	// Skip shape type (4) and bounding box (32)
-	numParts := int(binary.LittleEndian.Uint32(data[36:40]))
-	numPoints := int(binary.LittleEndian.Uint32(data[40:44]))
+	numParts := int(int32(binary.LittleEndian.Uint32(data[36:40])))
+	numPoints := int(int32(binary.LittleEndian.Uint32(data[40:44])))
 
 	if numParts <= 0 || numPoints <= 0 {
 		return nil, nil
@@ -297,11 +326,11 @@ func parsePolyLine(data []byte) (*GeoFeature, error) {
 		return nil, fmt.Errorf("polyline data too short: have %d, need %d", len(data), expectedSize)
 	}
 
-	// Read parts indices
+	// Read parts indices (start index of each part in the points array)
 	parts := make([]int, numParts)
 	offset := 44
 	for i := 0; i < numParts; i++ {
-		parts[i] = int(binary.LittleEndian.Uint32(data[offset : offset+4]))
+		parts[i] = int(int32(binary.LittleEndian.Uint32(data[offset : offset+4])))
 		offset += 4
 	}
 
@@ -314,12 +343,28 @@ func parsePolyLine(data []byte) (*GeoFeature, error) {
 		offset += 16
 	}
 
-	// For simplicity, combine all parts into one feature
-	// A more complete implementation would create multiple features
-	return &GeoFeature{
-		Type:   OverlayLine,
-		Points: allPoints,
-	}, nil
+	// A malformed part table (not starting at 0, not increasing, or pointing
+	// past the points) can't be trusted: fall back to a single line.
+	valid := parts[0] == 0
+	for i := 1; valid && i < numParts; i++ {
+		valid = parts[i] > parts[i-1] && parts[i] < numPoints
+	}
+	if !valid {
+		return []*GeoFeature{{Type: OverlayLine, Points: allPoints}}, nil
+	}
+
+	features := make([]*GeoFeature, 0, numParts)
+	for i, start := range parts {
+		end := numPoints
+		if i+1 < numParts {
+			end = parts[i+1]
+		}
+		features = append(features, &GeoFeature{
+			Type:   OverlayLine,
+			Points: allPoints[start:end:end],
+		})
+	}
+	return features, nil
 }
 
 // parsePolygon parses a Polygon shape (type 5, 15, 25)
@@ -430,6 +475,11 @@ func parseDBF(path string) ([]map[string]string, error) {
 
 	if int(headerSize) > len(data) {
 		return nil, fmt.Errorf("invalid dbf header size")
+	}
+	// A zero record size would make every "record" fit at the same offset:
+	// the loop below would then run recordCount (up to 2^32) times.
+	if recordSize == 0 {
+		return nil, fmt.Errorf("invalid dbf record size")
 	}
 
 	// Parse field descriptors

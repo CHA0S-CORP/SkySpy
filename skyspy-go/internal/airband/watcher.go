@@ -99,7 +99,9 @@ func (w *Watcher) Run(ctx context.Context) {
 			w.pollOnce(ctx)
 		case <-retryTicker.C:
 			if !w.dryRun {
-				w.failedQueue.RetryFailed(ctx, w.chanMap, w.uploader)
+				// Background: a retry pass can take minutes and must
+				// not stop new recordings from being picked up.
+				w.failedQueue.RetryFailedAsync(ctx, w.chanMap, w.uploader)
 			}
 		}
 	}
@@ -183,14 +185,17 @@ func (w *Watcher) processFile(ctx context.Context, fpath string) {
 	}
 
 	// Upload
-	if w.uploader.Upload(ctx, meta) {
+	switch w.uploader.UploadWithOutcome(ctx, meta) {
+	case UploadOK:
 		cleanupFiles(fpath)
-		result := ProcessResult{Metadata: meta, Action: ActionUploaded}
-		w.emit(result)
-	} else {
+		w.emit(ProcessResult{Metadata: meta, Action: ActionUploaded})
+	case UploadRejected:
+		// The server refused this file; retrying it can never succeed.
+		w.failedQueue.MoveToRejected(fpath)
+		w.emit(ProcessResult{Metadata: meta, Action: ActionFailed, Reason: "rejected_by_server"})
+	case UploadTransient:
 		w.failedQueue.MoveToFailed(fpath)
-		result := ProcessResult{Metadata: meta, Action: ActionFailed, Reason: "upload_failed"}
-		w.emit(result)
+		w.emit(ProcessResult{Metadata: meta, Action: ActionFailed, Reason: "upload_failed"})
 	}
 }
 
