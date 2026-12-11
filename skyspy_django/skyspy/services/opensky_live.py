@@ -9,7 +9,7 @@ Resolution: 5-second updates
 """
 
 import logging
-from datetime import datetime
+import time
 from typing import Any
 
 from django.conf import settings
@@ -303,7 +303,11 @@ def get_departures(airport_icao: str, begin: int | None = None, end: int | None 
     if not _is_enabled():
         return []
 
-    now = int(datetime.utcnow().timestamp())
+    # Default window snapped to the cache TTL: with a per-second "now" in the
+    # cache key no two default calls ever shared an entry, so the cache never
+    # hit and every call spent OpenSky API credits. (time.time(), not
+    # datetime.utcnow().timestamp(), which is offset on a non-UTC host.)
+    now = int(time.time()) // FLIGHTS_CACHE_TTL * FLIGHTS_CACHE_TTL
     begin = begin or (now - 86400)  # Default: last 24 hours
     end = end or now
 
@@ -357,8 +361,12 @@ def get_arrivals(airport_icao: str, begin: int | None = None, end: int | None = 
     if not _is_enabled():
         return []
 
-    now = int(datetime.utcnow().timestamp())
-    begin = begin or (now - 86400)
+    # Default window snapped to the cache TTL: with a per-second "now" in the
+    # cache key no two default calls ever shared an entry, so the cache never
+    # hit and every call spent OpenSky API credits. (time.time(), not
+    # datetime.utcnow().timestamp(), which is offset on a non-UTC host.)
+    now = int(time.time()) // FLIGHTS_CACHE_TTL * FLIGHTS_CACHE_TTL
+    begin = begin or (now - 86400)  # Default: last 24 hours
     end = end or now
 
     cache_key = f"opensky_arrivals_{airport_icao}_{begin}_{end}"

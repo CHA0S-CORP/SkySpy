@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 ADVISORY_CACHE_KEY = "airspace_advisories"
 BOUNDARY_CACHE_KEY = "airspace_boundaries"
 CACHE_TTL = 600  # 10 minutes
+# Max advisories returned by get_advisories().
+_ADVISORY_LIMIT = 100
 
 
 def _polygon_bounds(polygon) -> tuple[float, float, float, float] | None:
@@ -125,8 +127,14 @@ def get_advisories(
     if advisory_type:
         queryset = queryset.filter(advisory_type=advisory_type)
 
+    # With a location, the cap is applied AFTER the bounding-box filter below:
+    # slicing the newest 100 rows of every hazard type first silently dropped the
+    # advisory that actually covers the point whenever more than 100 were active
+    # (the turbulence scorer then scored a TURB polygon as 0).
+    locate = lat is not None and lon is not None
+    ordered = queryset.order_by("-valid_from")
     advisories = []
-    for adv in queryset.order_by("-valid_from")[:100]:
+    for adv in ordered if locate else ordered[:_ADVISORY_LIMIT]:
         advisories.append(_serialize_advisory(adv))
 
     # If no results, try cache
@@ -142,8 +150,8 @@ def get_advisories(
 
     # Location filter: keep advisories whose polygon bounding box contains the
     # point (advisories without geometry are kept to avoid hiding hazards)
-    if lat is not None and lon is not None:
-        advisories = [a for a in advisories if _advisory_covers_point(a, lat, lon)]
+    if locate:
+        advisories = [a for a in advisories if _advisory_covers_point(a, lat, lon)][:_ADVISORY_LIMIT]
 
     return advisories
 

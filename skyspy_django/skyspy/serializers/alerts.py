@@ -63,6 +63,19 @@ class SuppressionWindowSerializer(serializers.Serializer):
         return attrs
 
 
+def _has_usable_condition(rule_type, value, conditions) -> bool:
+    """True if a rule has something to evaluate.
+
+    Either a complete simple condition (type + non-blank value) or complex
+    conditions with at least one group. A rule with neither would be skipped by
+    the evaluator (it never matches), so reject it up front instead of saving a
+    rule that silently does nothing.
+    """
+    has_simple = bool(rule_type) and value is not None and str(value).strip() != ""
+    has_complex = isinstance(conditions, dict) and bool(conditions.get("groups"))
+    return has_simple or has_complex
+
+
 VALID_OPERATORS = ["eq", "neq", "ne", "lt", "le", "gt", "ge", "contains", "startswith", "endswith", "regex", "in"]
 
 
@@ -90,7 +103,9 @@ class AlertRuleCreateSerializer(serializers.Serializer):
     )
     cooldown_minutes = serializers.IntegerField(
         default=5,
-        min_value=0,
+        # 1 minute minimum (matches the model's MinValueValidator): a 0 cooldown
+        # re-fires the rule for every matching aircraft on every 1s cycle.
+        min_value=1,
         max_value=1440,
         help_text="Cooldown in minutes before rule can trigger again for same aircraft",
     )
@@ -117,6 +132,11 @@ class AlertRuleCreateSerializer(serializers.Serializer):
 
         if starts_at and expires_at and expires_at <= starts_at:
             raise serializers.ValidationError({"expires_at": "Expiration time must be after start time"})
+
+        if not _has_usable_condition(attrs.get("rule_type"), attrs.get("value"), attrs.get("conditions")):
+            raise serializers.ValidationError(
+                {"value": "A rule needs either a type with a non-blank value, or at least one condition group."}
+            )
 
         return attrs
 
@@ -156,7 +176,7 @@ class AlertRuleUpdateSerializer(serializers.Serializer):
     expires_at = serializers.DateTimeField(required=False, allow_null=True, help_text="Expiration time")
     api_url = serializers.CharField(max_length=500, required=False, allow_null=True, help_text="External API URL")
     cooldown_minutes = serializers.IntegerField(
-        required=False, min_value=0, max_value=1440, help_text="Cooldown in minutes"
+        required=False, min_value=1, max_value=1440, help_text="Cooldown in minutes"
     )
     visibility = serializers.ChoiceField(
         choices=["private", "shared", "public"], required=False, help_text="Rule visibility"
@@ -182,6 +202,18 @@ class AlertRuleUpdateSerializer(serializers.Serializer):
         serializer = ComplexConditionsSerializer(data=value)
         serializer.is_valid(raise_exception=True)
         return serializer.validated_data
+
+    def validate(self, attrs):
+        """Reject an update that would leave the rule with nothing to evaluate."""
+        instance = getattr(self, "instance", None)
+        if instance is not None and ("value" in attrs or "conditions" in attrs):
+            value = attrs.get("value", instance.value)
+            conditions = attrs.get("conditions", instance.conditions)
+            if not _has_usable_condition(instance.rule_type, value, conditions):
+                raise serializers.ValidationError(
+                    {"value": "A rule needs either a type with a non-blank value, or at least one condition group."}
+                )
+        return attrs
 
     def update(self, instance, validated_data):
         """Update an existing alert rule."""

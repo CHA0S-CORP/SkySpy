@@ -18,6 +18,7 @@ from rest_framework import exceptions
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from skyspy.api.throttles import LLMRateThrottle
 from skyspy.auth.authentication import APIKeyAuthentication, OptionalJWTAuthentication
 from skyspy.auth.permissions import CanUseAssistant
 from skyspy.services.assistant import agent
@@ -56,17 +57,45 @@ def _authorize_stream(request) -> bool:
     return bool(CanUseAssistant().has_permission(request, AssistantStreamView()))
 
 
+def _clean_inputs(data):
+    """Normalize an untrusted request body into ``(query, context, history)``.
+
+    A JSON body can be any type (``[]``, ``"x"``, ``42``) and its fields any
+    shape; the agent expects a string query, a string-or-None context and a list
+    history. Anything else is coerced to the empty value instead of raising
+    AttributeError/TypeError (a 500) deeper in.
+    """
+    if not isinstance(data, dict):
+        data = {}
+    query = data.get("query", "")
+    if not isinstance(query, str):
+        query = ""
+    context = data.get("context")
+    if context is not None and not isinstance(context, (str, dict)):
+        context = None
+    history = data.get("history")
+    if not isinstance(history, list):
+        history = None
+    return query, context, history
+
+
+def _stream_throttle_wait(request):
+    """Seconds to wait if the stream is over the LLM rate, else None (sync)."""
+    throttle = LLMRateThrottle()
+    if throttle.allow_request(request, AssistantStreamView()):
+        return None
+    return max(1, int(throttle.wait() or 1))
+
+
 class AssistantAskView(APIView):
     """Answer a question with the tool-calling agent (non-streaming)."""
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [CanUseAssistant]
+    throttle_classes = [LLMRateThrottle]
 
     def post(self, request):
-        data = request.data or {}
-        query = data.get("query", "")
-        context = data.get("context")
-        history = data.get("history")
+        query, context, history = _clean_inputs(request.data)
         result = agent.ask(query, context=context, history=history, user=request.user)
         http_status = 200 if result.get("status") in ("ok", "empty_query", "incomplete") else 503
         return Response(result, status=http_status)
@@ -82,13 +111,12 @@ class AssistantSuggestView(APIView):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [CanUseAssistant]
+    throttle_classes = [LLMRateThrottle]
 
     def post(self, request):
         from skyspy.services.assistant import suggest
 
-        data = request.data or {}
-        history = data.get("history")
-        context = data.get("context")
+        _query, context, history = _clean_inputs(request.data)
         suggestions = suggest.suggest_next_prompts(history, context=context)
         return Response({"suggestions": suggestions})
 
@@ -122,13 +150,23 @@ async def assistant_stream(request):
             status=403,
         )
 
+    # This plain async view bypasses DRF, so apply the scoped LLM throttle by
+    # hand (after auth, so the bucket keys on the user). Cache access is sync.
+    wait = await sync_to_async(_stream_throttle_wait)(request)
+    if wait is not None:
+        response = StreamingHttpResponse(
+            iter([_sse({"type": "error", "message": "rate limit exceeded", "retry_after": wait})]),
+            content_type="text/event-stream",
+            status=429,
+        )
+        response["Retry-After"] = str(wait)
+        return response
+
     try:
         body = json.loads(request.body or b"{}")
     except (ValueError, TypeError):
         body = {}
-    query = body.get("query", "")
-    context = body.get("context")
-    history = body.get("history")
+    query, context, history = _clean_inputs(body)
     # request.user is already resolved by _authorize_stream above; capture it for
     # the owner-scoped tools (bound via agent.astream(user=...)).
     user = request.user

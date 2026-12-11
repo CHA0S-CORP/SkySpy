@@ -14,8 +14,9 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.viewsets import ViewSet
 
+from skyspy.api.params import parse_int
 from skyspy.auth.authentication import APIKeyAuthentication, OptionalJWTAuthentication
-from skyspy.auth.permissions import FeatureBasedPermission
+from skyspy.auth.permissions import FeatureBasedPermission, HasSystemManagePermission
 from skyspy.models import AntennaAnalyticsSnapshot
 
 logger = logging.getLogger(__name__)
@@ -62,11 +63,7 @@ class AntennaAnalyticsViewSet(ViewSet):
     @action(detail=False, methods=["get"])
     def history(self, request):
         """Get historical antenna analytics snapshots."""
-        try:
-            hours = int(request.query_params.get("hours", 24))
-            hours = min(hours, 720)  # Cap at 30 days
-        except (ValueError, TypeError):
-            hours = 24
+        hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=720)
         snapshot_type = request.query_params.get("snapshot_type", "scheduled")
 
         cutoff = timezone.now() - timedelta(hours=hours)
@@ -90,11 +87,7 @@ class AntennaAnalyticsViewSet(ViewSet):
     @action(detail=False, methods=["get"])
     def trends(self, request):
         """Get antenna performance trends."""
-        try:
-            hours = int(request.query_params.get("hours", 24))
-            hours = min(hours, 720)  # Cap at 30 days
-        except (ValueError, TypeError):
-            hours = 24
+        hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=720)
         interval = request.query_params.get("interval", "hourly")
 
         cutoff = timezone.now() - timedelta(hours=hours)
@@ -122,7 +115,7 @@ class AntennaAnalyticsViewSet(ViewSet):
         for snapshot in snapshots:
             trend_data.append(
                 {
-                    "timestamp": snapshot.timestamp.isoformat() + "Z",
+                    "timestamp": snapshot.timestamp.isoformat().replace("+00:00", "Z"),
                     "max_range_nm": snapshot.max_range_nm,
                     "avg_range_nm": snapshot.avg_range_nm,
                     "coverage_percentage": snapshot.coverage_percentage,
@@ -156,11 +149,7 @@ class AntennaAnalyticsViewSet(ViewSet):
     @action(detail=False, methods=["get"])
     def coverage(self, request):
         """Get antenna coverage summary by direction."""
-        try:
-            hours = int(request.query_params.get("hours", 24))
-            hours = min(hours, 720)  # Cap at 30 days
-        except (ValueError, TypeError):
-            hours = 24
+        hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=720)
 
         cutoff = timezone.now() - timedelta(hours=hours)
 
@@ -230,7 +219,7 @@ class AntennaAnalyticsViewSet(ViewSet):
         return Response(
             {
                 "hours": hours,
-                "timestamp": snapshot.timestamp.isoformat() + "Z",
+                "timestamp": snapshot.timestamp.isoformat().replace("+00:00", "Z"),
                 "sectors": sectors,
                 "summary": {
                     "total_sectors": total_sectors,
@@ -255,16 +244,18 @@ class AntennaAnalyticsViewSet(ViewSet):
             OpenApiParameter(name="days", type=int, description="Retention days (default: 7)"),
         ],
     )
-    @action(detail=False, methods=["delete"])
+    @action(detail=False, methods=["delete"], permission_classes=[HasSystemManagePermission])
     def cleanup(self, request):
         """Delete old antenna analytics snapshots."""
-        try:
-            days = int(request.query_params.get("days", 7))
-            days = min(days, 365)  # Cap at 1 year
-        except (ValueError, TypeError):
-            days = 7
+        days = parse_int(request.query_params, "days", 7, min_value=1, max_value=365)
         cutoff = timezone.now() - timedelta(days=days)
 
         deleted_count, _ = AntennaAnalyticsSnapshot.objects.filter(timestamp__lt=cutoff).delete()
 
-        return Response({"deleted_count": deleted_count, "retention_days": days, "cutoff": cutoff.isoformat() + "Z"})
+        return Response(
+            {
+                "deleted_count": deleted_count,
+                "retention_days": days,
+                "cutoff": cutoff.isoformat().replace("+00:00", "Z"),
+            }
+        )

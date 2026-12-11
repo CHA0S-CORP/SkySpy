@@ -320,6 +320,21 @@ API_THROTTLE_EXTERNAL_LOOKUP=10/minute  # external DB / route lookups (OpenSky/A
 API_THROTTLE_WEATHER=30/minute          # METAR/TAF/PIREP/SIGMET/NEXRAD
 API_THROTTLE_GEODATA=60/minute          # geojson / terrain
 API_THROTTLE_ALERT_WRITE=60/minute      # alert-rule writes (create/update/toggle/bulk/import) — own bucket, NOT the login `auth` scope, so alert CRUD never shares the brute-force login budget (reads fall through to user/anon)
+API_THROTTLE_LLM=20/minute              # LLM-backed endpoints: assistant ask/suggest/stream + NOTAM ai-summary/brief (LLMRateThrottle)
+API_THROTTLE_MOBILE_POSITION=120/minute # mobile + Cannonball position polling (own bucket, not login `auth`)
+# Trusted reverse-proxy count for DRF throttle client-IP (REST_FRAMEWORK["NUM_PROXIES"]).
+# Unset, DRF trusts the client-controlled left-most X-Forwarded-For entry, so rotating
+# the header mints a new throttle bucket per request. 1 = bundled nginx (default); add 1
+# per extra hop (CDN/LB) or every visitor shares the CDN's bucket; 0 = no proxy
+# (REMOTE_ADDR only); empty = legacy trust-the-header.
+NUM_PROXIES=1
+# PUBLIC-MODE WRITES: in AUTH_MODE=public (DEV_MODE=False) FeatureBasedPermission lets
+# anonymous callers READ only. A non-SAFE method needs an authenticated user unless the
+# view opts in with `allow_anonymous_write = True` / `anonymous_write_actions = {...}`
+# (watchlist, favorites, notification channels, mobile + Cannonball location, safety
+# acknowledge, airframe photo fetch) or is in READ_ONLY_POST_VIEWS (assistant). Task
+# results (/tasks/) need auth to read and system.manage to revoke/purge; the global
+# notification config PATCH + test need system.manage.
 
 # Public-deploy hardening (production, DEBUG=False). See docs/20-public-deploy-checklist.md.
 # CSRF_TRUSTED_ORIGINS defaults to CORS_ALLOWED_ORIGINS. HTTPS/HSTS auto-enable when
@@ -434,6 +449,11 @@ ASSISTANT_TOOL_RETRIEVAL_SHADOW=False
 # ASSISTANT_CONTEXT_WINDOW): deep tool chains would overflow an 8k window, so the
 # effective budget is min(MAX_STEPS, MAX_STEPS_COMPACT) there.
 ASSISTANT_MAX_STEPS_COMPACT=8
+# ASSISTANT_TIMEOUT is both the per-model-call HTTP timeout AND the wall-clock
+# deadline for the whole run. On expiry the run finishes through the force-final
+# path (one synthesis call, <=30s, no retry) and still returns the steps/sources/
+# photos/maps gathered so far. Sync ask() cannot interrupt a blocking model call,
+# so its worst case is the deadline plus the one call in flight.
 ASSISTANT_TIMEOUT=120
 # Auto-inject a compact live-traffic snapshot into each query so answers are
 # grounded in the current picture without spending a tool call. Disable on

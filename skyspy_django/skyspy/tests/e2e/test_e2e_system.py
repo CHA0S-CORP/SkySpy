@@ -28,6 +28,7 @@ from django.core.cache import cache
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework import status
+from rest_framework.test import APIClient
 
 from skyspy.models import (
     AircraftSession,
@@ -1000,10 +1001,18 @@ class TestAPIKeySystemAccess:
         response = api_key_client.get("/health")
         assert response.status_code == status.HTTP_200_OK
 
-    def test_api_key_can_access_info(self, api_key_client):
-        """Test that API key can access info endpoint."""
-        response = api_key_client.get("/api/v1/system/info")
+    def test_api_key_can_access_info(self, operator_user, create_api_key):
+        """A key carrying the system.view_status scope can read system info."""
+        _, raw_key = create_api_key(operator_user, name="Status Key", scopes=["system.view_status"])
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f"ApiKey {raw_key}")
+        response = client.get("/api/v1/system/info")
         assert response.status_code == status.HTTP_200_OK
+
+    def test_scoped_api_key_without_system_scope_is_denied_info(self, api_key_client):
+        """A key scoped to other features must not reach system info."""
+        response = api_key_client.get("/api/v1/system/info")
+        assert response.status_code == status.HTTP_403_FORBIDDEN
 
 
 # =============================================================================

@@ -60,14 +60,8 @@ class SightingViewSet(viewsets.ModelViewSet):
         queryset = super().get_queryset()
 
         # Time range filter with hard limit
-        hours = self.request.query_params.get("hours", 24)
-        try:
-            hours = int(hours)
-        except ValueError:
-            hours = 24
-
         # Enforce maximum history hours (RPi optimization)
-        hours = min(hours, MAX_HISTORY_HOURS)
+        hours = parse_int(self.request.query_params, "hours", 24, min_value=1, max_value=MAX_HISTORY_HOURS)
 
         cutoff = timezone.now() - timedelta(hours=hours)
         queryset = queryset.filter(timestamp__gte=cutoff)
@@ -195,14 +189,8 @@ class SessionViewSet(viewsets.ModelViewSet):
         queryset = super().get_queryset()
 
         # Time range filter with hard limit
-        hours = self.request.query_params.get("hours", 24)
-        try:
-            hours = int(hours)
-        except ValueError:
-            hours = 24
-
         # Enforce maximum history hours (RPi optimization)
-        hours = min(hours, MAX_HISTORY_HOURS)
+        hours = parse_int(self.request.query_params, "hours", 24, min_value=1, max_value=MAX_HISTORY_HOURS)
 
         cutoff = timezone.now() - timedelta(hours=hours)
         queryset = queryset.filter(last_seen__gte=cutoff)
@@ -396,10 +384,7 @@ class HistoryViewSet(viewsets.ViewSet):
             hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=8760)
         except (ValueError, TypeError):
             hours = 24
-        try:
-            limit = int(request.query_params.get("limit", 10))
-        except (ValueError, TypeError):
-            limit = 10
+        limit = parse_int(request.query_params, "limit", 10, min_value=1, max_value=1000)
         include_info = request.query_params.get("include_info", "true").lower() == "true"
         cutoff = timezone.now() - timedelta(hours=hours)
 
@@ -930,10 +915,7 @@ class HistoryViewSet(viewsets.ViewSet):
             hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=8760)
         except (ValueError, TypeError):
             hours = 24
-        try:
-            sample_size = int(request.query_params.get("sample_size", 500))
-        except (ValueError, TypeError):
-            sample_size = 500
+        sample_size = parse_int(request.query_params, "sample_size", 500, min_value=1, max_value=5000)
         cutoff = timezone.now() - timedelta(hours=hours)
 
         # Build queryset
@@ -1159,10 +1141,7 @@ class HistoryViewSet(viewsets.ViewSet):
         """Get seasonal/monthly trend data."""
         from skyspy.services.time_comparison_stats import calculate_seasonal_trends, get_seasonal_trends
 
-        try:
-            months = int(request.query_params.get("months", 12))
-        except (ValueError, TypeError):
-            months = 12
+        months = parse_int(request.query_params, "months", 12, min_value=1, max_value=120)
         if months != 12:
             return Response(calculate_seasonal_trends(months))
         return Response(get_seasonal_trends())
@@ -1180,10 +1159,7 @@ class HistoryViewSet(viewsets.ViewSet):
         """Get day vs night traffic comparison."""
         from skyspy.services.time_comparison_stats import calculate_day_night_ratio, get_day_night_ratio
 
-        try:
-            days = int(request.query_params.get("days", 30))
-        except (ValueError, TypeError):
-            days = 30
+        days = parse_int(request.query_params, "days", 30, min_value=1, max_value=3650)
         if days != 30:
             return Response(calculate_day_night_ratio(days))
         return Response(get_day_night_ratio())
@@ -1204,10 +1180,7 @@ class HistoryViewSet(viewsets.ViewSet):
             get_weekend_weekday_patterns,
         )
 
-        try:
-            weeks = int(request.query_params.get("weeks", 4))
-        except (ValueError, TypeError):
-            weeks = 4
+        weeks = parse_int(request.query_params, "weeks", 4, min_value=1, max_value=520)
         if weeks != 4:
             return Response(calculate_weekend_weekday_patterns(weeks))
         return Response(get_weekend_weekday_patterns())
@@ -1225,10 +1198,7 @@ class HistoryViewSet(viewsets.ViewSet):
         """Get daily totals trend data."""
         from skyspy.services.time_comparison_stats import get_daily_totals
 
-        try:
-            days = int(request.query_params.get("days", 30))
-        except (ValueError, TypeError):
-            days = 30
+        days = parse_int(request.query_params, "days", 30, min_value=1, max_value=3650)
         return Response(get_daily_totals(days))
 
     @extend_schema(
@@ -1244,10 +1214,7 @@ class HistoryViewSet(viewsets.ViewSet):
         """Get weekly totals trend data."""
         from skyspy.services.time_comparison_stats import get_weekly_totals
 
-        try:
-            weeks = int(request.query_params.get("weeks", 12))
-        except (ValueError, TypeError):
-            weeks = 12
+        weeks = parse_int(request.query_params, "weeks", 12, min_value=1, max_value=520)
         return Response(get_weekly_totals(weeks))
 
     @extend_schema(
@@ -1263,10 +1230,7 @@ class HistoryViewSet(viewsets.ViewSet):
         """Get monthly totals trend data."""
         from skyspy.services.time_comparison_stats import get_monthly_totals
 
-        try:
-            months = int(request.query_params.get("months", 12))
-        except (ValueError, TypeError):
-            months = 12
+        months = parse_int(request.query_params, "months", 12, min_value=1, max_value=120)
         return Response(get_monthly_totals(months))
 
     @extend_schema(

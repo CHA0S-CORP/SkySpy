@@ -7,7 +7,9 @@ broadcasting from sync contexts (Celery), and other Socket.IO helpers.
 
 from .batcher import DEFAULT_BATCH_CONFIG, MessageBatcher
 from .broadcast import (
+    alert_rooms_for_user,
     broadcast_aircraft_update,
+    broadcast_alert_triggered,
     broadcast_safety_event,
     broadcast_to_all,
     broadcast_to_room,
@@ -29,6 +31,8 @@ __all__ = [
     "broadcast_to_all",
     "broadcast_aircraft_update",
     "broadcast_safety_event",
+    "alert_rooms_for_user",
+    "broadcast_alert_triggered",
     # Snapshot caching
     "SnapshotCache",
     "snapshot_cache",

@@ -36,6 +36,7 @@ from skyspy.socketio.namespaces.mixins.safety import SafetyHandlerMixin
 from skyspy.socketio.namespaces.mixins.stats import StatsHandlerMixin
 from skyspy.socketio.namespaces.mixins.system import SystemHandlerMixin
 from skyspy.socketio.server import sio
+from skyspy.socketio.utils.broadcast import alert_rooms_for_user
 from skyspy.socketio.utils.rate_limiter import DEFAULT_RATE_LIMITS, RateLimiter
 from skyspy.socketio.utils.snapshot_cache import snapshot_cache
 
@@ -188,6 +189,25 @@ class MainNamespace(
         "stats-time-comparison": "stats.view",
     }
 
+    # Request types that require an AUTHENTICATED user even in AUTH_MODE=public
+    # (mirrors REST RequireAuthenticated): sensitive infrastructure detail.
+    # Write-type requests (permission action in WRITE_ACTIONS) are gated the same
+    # way - see _requires_auth_in_public. Relaxed only by DEV_MODE (_dev_bypass).
+    SENSITIVE_REQUEST_TYPES = frozenset({"system-info", "system-databases"})
+
+    # Write-type requests that stay open to anonymous sessions in public mode,
+    # mirroring the REST views that opt in with anonymous_write_actions
+    # (SafetyEventViewSet acknowledge): the public dashboard acknowledges
+    # safety events over this socket.
+    PUBLIC_ANONYMOUS_WRITE_TYPES = frozenset({"safety-acknowledge"})
+
+    # Max aircraft per emitted frame for the connect/subscribe aircraft snapshot.
+    # A dense feed's full list exceeds the ~1 MB frame budget (which drops the
+    # socket), so the list is split: the first chunk goes out as the snapshot
+    # and the rest as additive ``aircraft:update`` type="full" frames, which the
+    # client merges. Event shapes are unchanged.
+    AIRCRAFT_SNAPSHOT_CHUNK = 250
+
     def __init__(self, namespace: str = "/"):
         super().__init__(namespace)
         # Per-session state is stored via sio.save_session/get_session.
@@ -335,6 +355,10 @@ class MainNamespace(
                     # Join room
                     room = f"topic_{topic}"
                     await sio.enter_room(sid, room)
+                    if topic == "alerts":
+                        # Owner-scoped live delivery rooms (see alert_rooms_for_user)
+                        for scoped_room in alert_rooms_for_user(user):
+                            await sio.enter_room(sid, scoped_room)
                     if topic not in subscribed:
                         subscribed.append(topic)
                     joined.append(topic)
@@ -387,6 +411,9 @@ class MainNamespace(
                 if topic in subscribed:
                     room = f"topic_{topic}"
                     await sio.leave_room(sid, room)
+                    if topic == "alerts":
+                        for scoped_room in alert_rooms_for_user(session.get("user")):
+                            await sio.leave_room(sid, scoped_room)
                     subscribed.discard(topic)
                     left.append(topic)
                     logger.debug(f"{sid} unsubscribed from {topic}")
@@ -550,25 +577,64 @@ class MainNamespace(
 
         event_name = self.SNAPSHOT_EVENT_NAMES.get(topic, f"{topic}:snapshot")
 
-        cached_json = snapshot_cache.get_snapshot(topic)
+        if topic == "alerts":
+            # Alert history is owner-scoped, so it must never go through the
+            # shared per-topic snapshot cache (one user's private alerts would
+            # be served to every other subscriber). Generate it per session.
+            session = await sio.get_session(sid)
+            data = await self._generate_topic_snapshot(topic, user=session.get("user"))
+            if data is not None:
+                await sio.emit(event_name, data, to=sid, namespace=self.namespace)
+            return
+
+        # The snapshot cache does synchronous Redis I/O - keep it off the event
+        # loop (thread_sensitive=False: no ORM, must not queue behind DB work).
+        cached_json = await sync_to_async(snapshot_cache.get_snapshot, thread_sensitive=False)(topic)
 
         if cached_json:
             try:
                 data = json.loads(cached_json)
-                await sio.emit(event_name, data, to=sid, namespace=self.namespace)
+                await self._emit_snapshot(sid, topic, event_name, data)
                 logger.debug(f"[_emit_cached_snapshot] Emitted cached {event_name} to {sid}")
                 return
             except json.JSONDecodeError:
                 logger.warning(f"Invalid cached JSON for topic {topic}, regenerating")
-                snapshot_cache.invalidate(topic)
+                await sync_to_async(snapshot_cache.invalidate, thread_sensitive=False)(topic)
 
         data = await self._generate_topic_snapshot(topic)
         if data is not None:
-            snapshot_cache.set_snapshot(topic, data)
-            await sio.emit(event_name, data, to=sid, namespace=self.namespace)
+            await sync_to_async(snapshot_cache.set_snapshot, thread_sensitive=False)(topic, data)
+            await self._emit_snapshot(sid, topic, event_name, data)
             logger.debug(f"[_emit_cached_snapshot] Emitted fresh {event_name} to {sid}")
 
-    async def _generate_topic_snapshot(self, topic: str) -> dict | None:
+    async def _emit_snapshot(self, sid: str, topic: str, event_name: str, data: dict):
+        """Emit one topic snapshot, splitting an oversized aircraft list.
+
+        The first chunk is the snapshot itself (the client replaces its state
+        with it); remaining aircraft follow as ``aircraft:update`` type="full"
+        frames, which the client merges additively. ``count`` stays the total.
+        """
+        aircraft = data.get("aircraft") if isinstance(data, dict) else None
+        chunk = self.AIRCRAFT_SNAPSHOT_CHUNK
+        if topic != "aircraft" or not isinstance(aircraft, list) or len(aircraft) <= chunk:
+            await sio.emit(event_name, data, to=sid, namespace=self.namespace)
+            return
+
+        await sio.emit(event_name, {**data, "aircraft": aircraft[:chunk]}, to=sid, namespace=self.namespace)
+        for start in range(chunk, len(aircraft), chunk):
+            await sio.emit(
+                "aircraft:update",
+                {
+                    "type": "full",
+                    "aircraft": aircraft[start : start + chunk],
+                    "count": len(aircraft),
+                    "timestamp": data.get("timestamp"),
+                },
+                to=sid,
+                namespace=self.namespace,
+            )
+
+    async def _generate_topic_snapshot(self, topic: str, user=None) -> dict | None:
         """Generate a fresh snapshot for a topic."""
         timestamp = timezone.now().isoformat()
 
@@ -582,7 +648,8 @@ class MainNamespace(
             safety_events = await self._get_safety_events({"hours": 24, "limit": 50})
             return {"events": safety_events, "count": len(safety_events), "timestamp": timestamp}
         elif topic == "alerts":
-            alert_data = await self._get_alert_snapshot({"hours": 24, "limit": 50})
+            # Owner-scoped: only alerts this session's user may see.
+            alert_data = await self._get_alert_snapshot({"hours": 24, "limit": 50, "_user": user})
             return {
                 "alerts": alert_data.get("alerts", []),
                 "count": alert_data.get("count", 0),
@@ -609,10 +676,65 @@ class MainNamespace(
     # Permission Helpers
     # =========================================================================
 
+    def _requires_auth_in_public(self, request_type: str) -> bool:
+        """True for request types that must not be served to anonymous sessions
+        even in AUTH_MODE=public: sensitive infrastructure reads plus every
+        write-type request (permission action in WRITE_ACTIONS)."""
+        from skyspy.socketio.middleware.permissions import WRITE_ACTIONS
+
+        canonical = self._canonical_request_types(request_type)
+        if canonical & self.PUBLIC_ANONYMOUS_WRITE_TYPES and not canonical & self.SENSITIVE_REQUEST_TYPES:
+            return False
+        for rtype in canonical:
+            if rtype in self.SENSITIVE_REQUEST_TYPES:
+                return True
+            perm = self.REQUEST_PERMISSIONS.get(rtype)
+            if perm and perm.partition(".")[2] in WRITE_ACTIONS:
+                return True
+        return False
+
+    def _canonical_request_types(self, request_type: str) -> set:
+        """All listed request types that resolve to the same handler.
+
+        on_request dispatches via ``getattr(self, "_handle_<type>")`` before the
+        dispatch table, so an unlisted spelling ("alert_rule_create",
+        "database-stats") reaches the same handler as its listed alias
+        ("alert-rule-create", "system-databases"). The public-mode gate must
+        treat every such alias as the listed type, or it is trivially bypassed.
+        """
+        types = {request_type}
+        handler_name = f"_handle_{request_type.replace('-', '_')}"
+        for rtype, handler in self._dispatch_table().items():
+            if getattr(handler, "__name__", "") == handler_name:
+                types.add(rtype)
+        for rtype in self.REQUEST_PERMISSIONS:
+            if f"_handle_{rtype.replace('-', '_')}" == handler_name:
+                types.add(rtype)
+        return types
+
     async def _check_request_permission(self, sid: str, request_type: str) -> bool:
         """Check if the session user has permission for this request type."""
         auth_mode = getattr(settings, "AUTH_MODE", "hybrid")
         if auth_mode == "public":
+            if not self._requires_auth_in_public(request_type):
+                return True
+            # Write-type and sensitive requests need a signed-in user even on a
+            # public dashboard (mirrors REST RequireAuthenticated). DEV_MODE
+            # relaxes this for local development.
+            from skyspy.auth.permissions import _dev_bypass
+            from skyspy.socketio.middleware.permissions import scope_denies
+
+            if _dev_bypass():
+                return True
+            session = await sio.get_session(sid)
+            user = session.get("user")
+            if not user or not user.is_authenticated:
+                logger.warning(f"Denying {request_type}: authentication required in public mode")
+                return False
+            public_perm = self.REQUEST_PERMISSIONS.get(request_type)
+            if public_perm and scope_denies(session.get("api_key_scopes"), public_perm):
+                logger.warning(f"Denying request {request_type}: API key scopes do not cover {public_perm}")
+                return False
             return True
 
         required_perm = self.REQUEST_PERMISSIONS.get(request_type)
@@ -667,7 +789,14 @@ class MainNamespace(
 
     async def _handle_generic_request(self, request_type: str, params: dict):
         """Route request types to handler methods across all mixins."""
-        handlers = {
+        handler = self._dispatch_table().get(request_type)
+        if handler:
+            return await handler(params)
+        return None
+
+    def _dispatch_table(self) -> dict:
+        """Request type -> handler method, across all mixins."""
+        return {
             # Aircraft
             "aircraft": self._handle_aircraft,
             "aircraft_list": self._handle_aircraft_list,
@@ -747,11 +876,6 @@ class MainNamespace(
             "stats-favorites": self._handle_favorites_stats,
             "stats-time-comparison": self._handle_time_comparison,
         }
-
-        handler = handlers.get(request_type)
-        if handler:
-            return await handler(params)
-        return None
 
 
 # Register the namespace with the Socket.IO server

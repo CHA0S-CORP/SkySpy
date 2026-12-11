@@ -14,7 +14,7 @@ import httpx
 from django.core.cache import cache
 from django.db import DatabaseError, transaction
 from django.db.models import Max
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from skyspy.models import CachedPirep
 
@@ -147,6 +147,110 @@ def _parse_pirep_time(pirep: dict) -> datetime | None:
     return None
 
 
+def _pirep_first(pirep: dict, *keys):
+    """First of ``keys`` carrying a real value (AWC sends "" / null for absent)."""
+    for key in keys:
+        value = pirep.get(key)
+        if value is not None and value != "":
+            return value
+    return None
+
+
+def _pirep_hundreds_to_ft(value) -> int | None:
+    """AWC flight-level style value (hundreds of feet, e.g. 155) -> feet."""
+    try:
+        return int(round(float(value) * 100))
+    except (TypeError, ValueError):
+        return None
+
+
+def _pirep_int(value) -> int | None:
+    try:
+        return int(round(float(value)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _pirep_layer_ft(pirep: dict, base_key: str, top_key: str, legacy_base: str, legacy_top: str):
+    """(base_ft, top_ft) of a turbulence/icing layer.
+
+    AWC's ``tbBas1``/``tbTop1``/``icgBas1``/``icgTop1`` are in HUNDREDS of feet
+    and are sometimes reported top-first ("TB MOD 155-140"), so normalize the
+    order. The legacy keys (already feet) are honored when the AWC ones are absent.
+    """
+    base = _pirep_hundreds_to_ft(_pirep_first(pirep, base_key))
+    top = _pirep_hundreds_to_ft(_pirep_first(pirep, top_key))
+    if base is None and top is None:
+        return _pirep_int(_pirep_first(pirep, legacy_base)), _pirep_int(_pirep_first(pirep, legacy_top))
+    if base is not None and top is not None and base > top:
+        base, top = top, base
+    return base, top
+
+
+def _pirep_sky_cover(pirep: dict) -> str | None:
+    """Compact sky-cover string from AWC's ``clouds`` list (or the legacy string)."""
+    clouds = pirep.get("clouds")
+    if isinstance(clouds, list) and clouds:
+        parts = []
+        for layer in clouds:
+            if not isinstance(layer, dict):
+                continue
+            cover = layer.get("cover") or ""
+            base = layer.get("base")
+            parts.append(f"{cover}{int(base) // 100:03d}" if isinstance(base, (int, float)) else str(cover))
+        text = " ".join(p for p in parts if p)
+        return text[:100] or None
+    legacy = _pirep_first(pirep, "skyCondition")
+    return str(legacy)[:100] if legacy is not None else None
+
+
+def _pirep_upstream_fields(pirep: dict) -> dict:
+    """Map an AWC ``/api/data/pirep?format=json`` row onto CachedPirep columns.
+
+    The live AWC schema (verified against the API) is ``pirepType``, ``fltLvl``
+    (hundreds of feet), ``tbInt1``/``tbType1``/``tbFreq1``/``tbBas1``/``tbTop1``,
+    ``icgInt1``/``icgType1``/``icgBas1``/``icgTop1``, ``clouds`` and ``icaoId``.
+    The ingest used to read ``turbType``/``altFt``/``turbBas``/``iceType``/… —
+    keys AWC never sends — so every turbulence/icing/altitude column was NULL and
+    the PIREP component of the turbulence score was always 0. The old spellings
+    are still accepted as a fallback (fixtures, other feeds).
+
+    ``turbulence_type`` holds the reported INTENSITY (NEG/LGT/MOD/SEV…), which is
+    what the column's choices and ``pirep_decoder.TURBULENCE_CODES`` key on.
+    """
+    # Report type: AWC says "PIREP" / "AIREP" / "Urgent PIREP"; the column is the
+    # 10-char UA/UUA code ("Urgent PIREP" would not even fit).
+    raw_type = str(_pirep_first(pirep, "reportType", "pirepType") or "UA").strip().upper()
+    report_type = "UUA" if raw_type == "UUA" or "URGENT" in raw_type else "UA"
+
+    flight_level = _pirep_int(_pirep_first(pirep, "fltLvl", "fltlvl"))
+    altitude_ft = _pirep_int(_pirep_first(pirep, "altFt"))
+    if altitude_ft is None and flight_level is not None:
+        altitude_ft = flight_level * 100
+
+    turb_base, turb_top = _pirep_layer_ft(pirep, "tbBas1", "tbTop1", "turbBas", "turbTop")
+    ice_base, ice_top = _pirep_layer_ft(pirep, "icgBas1", "icgTop1", "icgBas", "icgTop")
+
+    def _text(value, length: int):
+        return str(value).strip().upper()[:length] if value is not None else None
+
+    return {
+        "report_type": report_type,
+        "location": _text(_pirep_first(pirep, "location", "icaoId"), 50),
+        "flight_level": flight_level,
+        "altitude_ft": altitude_ft,
+        "turbulence_type": _text(_pirep_first(pirep, "tbInt1", "turbType"), 20),
+        "turbulence_freq": _text(_pirep_first(pirep, "tbFreq1", "turbFreq"), 20),
+        "turbulence_base_ft": turb_base,
+        "turbulence_top_ft": turb_top,
+        "icing_type": _text(_pirep_first(pirep, "icgType1", "iceType"), 20),
+        "icing_intensity": _text(_pirep_first(pirep, "icgInt1", "iceInt"), 20),
+        "icing_base_ft": ice_base,
+        "icing_top_ft": ice_top,
+        "sky_cover": _pirep_sky_cover(pirep),
+    }
+
+
 @transaction.atomic
 def store_pirep(pirep: dict) -> int | None:
     """Store a single PIREP in the database."""
@@ -160,27 +264,16 @@ def store_pirep(pirep: dict) -> int | None:
         return None
 
     try:
+        fields = _pirep_upstream_fields(pirep)
         cached_pirep = CachedPirep.objects.create(
             pirep_id=pirep_id,
-            report_type=pirep.get("reportType", "UA"),
             latitude=pirep.get("lat"),
             longitude=pirep.get("lon"),
-            location=pirep.get("location"),
             observation_time=_parse_pirep_time(pirep),
-            flight_level=pirep.get("fltlvl"),
-            altitude_ft=pirep.get("altFt"),
             aircraft_type=pirep.get("acType"),
-            turbulence_type=pirep.get("turbType"),
-            turbulence_freq=pirep.get("turbFreq"),
-            turbulence_base_ft=pirep.get("turbBas"),
-            turbulence_top_ft=pirep.get("turbTop"),
-            icing_type=pirep.get("iceType"),
-            icing_intensity=pirep.get("iceInt"),
-            icing_base_ft=pirep.get("icgBas"),
-            icing_top_ft=pirep.get("icgTop"),
-            sky_cover=pirep.get("skyCondition"),
+            **fields,
             visibility_sm=pirep.get("visib"),
-            weather=pirep.get("wxString"),
+            weather=_pirep_first(pirep, "wxString"),
             temperature_c=pirep.get("temp"),
             wind_dir=pirep.get("wdir"),
             wind_speed_kt=pirep.get("wspd"),
@@ -230,10 +323,14 @@ def get_cached_pireps(
 
     # Add bounding box filter if location specified
     if lat is not None and lon is not None:
+        # A degree of longitude shrinks with cos(lat); without the correction the
+        # east/west prefilter was narrower than radius_nm (124nm of a 150nm radius
+        # at 34N, half of it at 60N) and dropped PIREPs the haversine would keep.
         deg_offset = radius_nm / 60.0
+        lon_offset = deg_offset / max(cos(radians(lat)), 0.1)
         queryset = queryset.filter(
             latitude__range=(lat - deg_offset, lat + deg_offset),
-            longitude__range=(lon - deg_offset, lon + deg_offset),
+            longitude__range=(lon - lon_offset, lon + lon_offset),
         )
 
     pireps = list(queryset.order_by("-observation_time")[: limit * 2])
@@ -316,9 +413,10 @@ def get_historical_pireps(
     # Add bounding box filter if location specified
     if lat is not None and lon is not None:
         deg_offset = radius_nm / 60.0
+        lon_offset = deg_offset / max(cos(radians(lat)), 0.1)  # see get_cached_pireps
         queryset = queryset.filter(
             latitude__range=(lat - deg_offset, lat + deg_offset),
-            longitude__range=(lon - deg_offset, lon + deg_offset),
+            longitude__range=(lon - lon_offset, lon + lon_offset),
         )
 
     # Filter by condition type
@@ -452,10 +550,26 @@ def _http() -> httpx.Client:
     return client
 
 
+def _is_transient_http_error(exc: BaseException) -> bool:
+    """Retry only failures that can plausibly succeed on a re-send.
+
+    Network/timeout errors and 5xx are transient; a 4xx (bad params, a retired
+    endpoint, 429) is a definitive answer and re-sending just burns the budget.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code >= 500
+    return isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
+
+
+# reraise=True is load-bearing: without it tenacity raises its own RetryError once
+# the attempts are spent, which is NOT an httpx.HTTPError — so it sailed past
+# every `except httpx.HTTPError` below and crashed callers (the turbulence scorer,
+# the SIGMET/METAR/TAF fetchers) instead of degrading to an empty result.
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=1, max=10),
-    retry=retry_if_exception_type((httpx.HTTPError, httpx.TimeoutException)),
+    retry=retry_if_exception(_is_transient_http_error),
+    reraise=True,
 )
 def _http_get_awc(url: str, params: dict, timeout: float = 15.0) -> httpx.Response:
     """HTTP GET with retry logic for AWC API."""
@@ -477,7 +591,7 @@ def _fetch_awc_data(endpoint: str, params: dict) -> dict | list:
     try:
         response = _http_get_awc(f"{AWC_BASE}/{endpoint}", params, timeout=15.0)
         return response.json() if response.text else []
-    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, ConnectionError, OSError) as e:
         logger.error(f"AWC API request failed for {endpoint}: {e}")
         return {"error": str(e)}
 
@@ -735,7 +849,8 @@ MESONET_TIMESTAMP_URL = "https://mesonet.agron.iastate.edu/json/radar_time.py"
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=1, max=10),
-    retry=retry_if_exception_type((httpx.HTTPError, httpx.TimeoutException)),
+    retry=retry_if_exception(_is_transient_http_error),
+    reraise=True,
 )
 def _fetch_nexrad_image(bbox: str, width: int = 1024, height: int = 1024) -> bytes | None:
     """Fetch NEXRAD composite reflectivity image from Iowa State Mesonet."""
@@ -824,6 +939,11 @@ def fetch_radar_timestamp() -> str | None:
 # =============================================================================
 
 
+# Set while the AWC windtemp endpoint is failing, so callers skip it entirely.
+_WINDS_UNAVAILABLE_KEY = "winds:aloft:unavailable"
+_WINDS_FAILURE_BACKOFF = 300  # seconds; transient failures
+
+
 def fetch_winds_aloft(lat: float, lon: float, ttl: int = 3600) -> dict | None:
     """
     Fetch winds aloft forecast data from AWC.
@@ -840,6 +960,11 @@ def fetch_winds_aloft(lat: float, lon: float, ttl: int = 3600) -> dict | None:
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
+    # Endpoint-wide negative cache: the per-aircraft turbulence scorer calls this
+    # once per 0.1-degree grid cell, so an upstream that is down (or has retired
+    # the product and answers 4xx) must not be re-hit for every cell every run.
+    if cache.get(_WINDS_UNAVAILABLE_KEY):
+        return None
 
     try:
         # The AWC windtemp endpoint has no JSON representation - it returns raw
@@ -857,7 +982,16 @@ def fetch_winds_aloft(lat: float, lon: float, ttl: int = 3600) -> dict | None:
         cache.set(cache_key, data, ttl)
         return data
     except (httpx.HTTPError, ValueError, KeyError, TypeError, ConnectionError, OSError) as e:
-        logger.warning(f"Failed to fetch winds aloft: {e}")
+        # A 4xx (other than 429) is a definitive "not served" — back off for the
+        # full TTL; anything else is treated as a transient outage.
+        permanent = (
+            isinstance(e, httpx.HTTPStatusError)
+            and 400 <= e.response.status_code < 500
+            and e.response.status_code != 429
+        )
+        backoff = ttl if permanent else _WINDS_FAILURE_BACKOFF
+        cache.set(_WINDS_UNAVAILABLE_KEY, True, backoff)
+        logger.warning(f"Failed to fetch winds aloft (backing off {backoff}s): {e}")
         return None
 
 
@@ -899,6 +1033,6 @@ def fetch_sigmets(ttl: int = 900) -> list:
 
         cache.set(cache_key, data, ttl)
         return data
-    except (ValueError, KeyError, TypeError, ConnectionError, OSError) as e:
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, ConnectionError, OSError) as e:
         logger.warning(f"Failed to fetch SIGMETs: {e}")
         return []

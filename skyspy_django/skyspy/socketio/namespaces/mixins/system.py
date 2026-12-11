@@ -13,12 +13,27 @@ from skyspy.socketio.server import sio
 logger = logging.getLogger(__name__)
 
 
+def _feeder_location_for(user) -> tuple:
+    """Feeder (lat, lon) for the caller, or (None, None) when it must be hidden.
+
+    The antenna location is sensitive infrastructure detail: REST /system/status
+    only returns it to authenticated users, so the socket mirrors that. DEV_MODE
+    relaxes it for local development. The keys stay on the wire (null values) so
+    clients fall back to their default map centre.
+    """
+    from skyspy.auth.permissions import _dev_bypass
+
+    if _dev_bypass() or (user is not None and getattr(user, "is_authenticated", False)):
+        return getattr(settings, "FEEDER_LAT", None), getattr(settings, "FEEDER_LON", None)
+    return None, None
+
+
 class SystemHandlerMixin:
     """System status, health checks, database stats, and permission helpers."""
 
     async def _handle_status(self, params: dict):
         """Get basic system status."""
-        return await self._get_system_status()
+        return await self._get_system_status(params.get("_user"))
 
     async def _handle_health(self, params: dict):
         """Get service health checks."""
@@ -30,7 +45,7 @@ class SystemHandlerMixin:
 
     async def _handle_system_status(self, params: dict):
         """Get detailed system status."""
-        return await self._get_detailed_system_status()
+        return await self._get_detailed_system_status(params.get("_user"))
 
     async def _handle_database_stats(self, params: dict):
         """Get database statistics."""
@@ -56,8 +71,9 @@ class SystemHandlerMixin:
     # -----------------------------------------------------------------
 
     @sync_to_async
-    def _get_system_status(self):
+    def _get_system_status(self, user=None):
         """Get basic system status."""
+        feeder_lat, feeder_lon = _feeder_location_for(user)
         aircraft_list = cache.get("current_aircraft", [])
         adsb_online = cache.get("adsb_online", False)
         celery_ok = cache.get("celery_heartbeat", False)
@@ -66,12 +82,13 @@ class SystemHandlerMixin:
             "online": adsb_online,
             "aircraft_count": len(aircraft_list),
             "celery_running": celery_ok,
-            # Feeder location — must mirror the REST StatusView so the dashboard
+            # Feeder location — mirrors the REST StatusView so the dashboard
             # (which prefers this WS 'status' request over REST) can centre the
-            # map on the feeder instead of falling back to a hard-coded default.
+            # map on the feeder. Like REST, it is only disclosed to authenticated
+            # callers (null for anonymous sessions outside DEV_MODE).
             "location": {
-                "latitude": getattr(settings, "FEEDER_LAT", None),
-                "longitude": getattr(settings, "FEEDER_LON", None),
+                "latitude": feeder_lat,
+                "longitude": feeder_lon,
             },
             "timestamp": datetime.utcnow().isoformat() + "Z",
         }
@@ -133,9 +150,11 @@ class SystemHandlerMixin:
         }
 
     @sync_to_async
-    def _get_detailed_system_status(self):
+    def _get_detailed_system_status(self, user=None):
         """Get detailed system status."""
         from skyspy.models import AcarsMessage, AircraftSighting, SafetyEvent
+
+        feeder_lat, feeder_lon = _feeder_location_for(user)
 
         aircraft_list = cache.get("current_aircraft", [])
 
@@ -161,8 +180,8 @@ class SystemHandlerMixin:
                 "messages": cache.get("aircraft_messages", 0),
             },
             "feeder": {
-                "latitude": getattr(settings, "FEEDER_LAT", None),
-                "longitude": getattr(settings, "FEEDER_LON", None),
+                "latitude": feeder_lat,
+                "longitude": feeder_lon,
             },
             "timestamp": datetime.utcnow().isoformat() + "Z",
         }

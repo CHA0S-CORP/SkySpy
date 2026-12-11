@@ -11,10 +11,11 @@ from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from rest_framework.permissions import SAFE_METHODS
 from rest_framework.response import Response
 
 from skyspy.auth.authentication import APIKeyAuthentication, OptionalJWTAuthentication
-from skyspy.auth.permissions import FeatureBasedPermission
+from skyspy.auth.permissions import FeatureBasedPermission, HasSystemManagePermission
 from skyspy.models import NotificationChannel, NotificationConfig, NotificationLog, SkyspyUser
 from skyspy.serializers.notifications import (
     NotificationChannelCreateSerializer,
@@ -44,6 +45,16 @@ def _is_admin_user(user) -> bool:
         return "alerts.manage_all" in permissions
     except SkyspyUser.DoesNotExist:
         return False
+
+
+def _delivery_blocked(url: str) -> bool:
+    """True when ``url`` must not be handed to Apprise (SSRF gate).
+
+    Lazy import: services.notifications pulls in apprise + DNS helpers.
+    """
+    from skyspy.services.notifications import webhook_delivery_allowed
+
+    return not webhook_delivery_allowed(url)
 
 
 # Channel type information with URL templates and required fields
@@ -161,6 +172,11 @@ class NotificationChannelViewSet(viewsets.ModelViewSet):
     queryset = NotificationChannel.objects.all()
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [FeatureBasedPermission]
+    # Deliberately anonymous-writable in AUTH_MODE=public: a public station has a
+    # shared set of owner-less channels (see get_queryset/_can_edit). Per-object
+    # checks below still stop an anonymous caller touching owned/global channels,
+    # and every delivery goes through the SSRF gate.
+    allow_anonymous_write = True
     filter_backends = [DjangoFilterBackend]
     filterset_fields = ["channel_type", "enabled", "is_global", "verified"]
 
@@ -286,11 +302,24 @@ class NotificationChannelViewSet(viewsets.ModelViewSet):
         """Send a test notification to this channel."""
         channel = self.get_object()
 
+        # Sending through a channel is a write on it: only someone who could
+        # edit the channel may fire arbitrary text at its recipients.
+        # (DEV_MODE keeps the documented local-dev relaxation.)
+        if not getattr(settings, "DEV_MODE", False) and not self._can_edit(request.user, channel):
+            return Response({"error": "Permission denied"}, status=status.HTTP_403_FORBIDDEN)
+
         if not channel.enabled:
             return Response({"success": False, "message": "Channel is disabled", "servers_notified": 0})
 
-        title = request.data.get("title", "SkysPy Test Notification")
-        message = request.data.get("message", "This is a test notification from SkysPy.")
+        # SSRF gate: never hand an internal/private target to Apprise.
+        if _delivery_blocked(channel.apprise_url):
+            return Response(
+                {"success": False, "message": "Channel URL targets a blocked address", "servers_notified": 0},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        title = str(request.data.get("title") or "SkysPy Test Notification")[:200]
+        message = str(request.data.get("message") or "This is a test notification from SkysPy.")[:2000]
 
         try:
             import apprise
@@ -339,8 +368,10 @@ class NotificationChannelViewSet(viewsets.ModelViewSet):
             channel.last_error = str(e)
             channel.save()
 
+            # Don't echo the raw exception: it can carry response bodies / internal
+            # addresses from the target (an SSRF read-back channel).
             return Response(
-                {"success": False, "message": str(e), "servers_notified": 0},
+                {"success": False, "message": "Failed to send notification", "servers_notified": 0},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
@@ -369,6 +400,21 @@ class NotificationViewSet(viewsets.ViewSet):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [FeatureBasedPermission]
+
+    def get_permissions(self):
+        """The global config is station-wide: changing or firing it is admin-only.
+
+        ``config`` serves GET (masked read, feature-gated) and PATCH on one
+        action, so key on the method. ``test`` sends through every global URL.
+        Enforced in every AUTH_MODE (HasSystemManagePermission has no public or
+        dev bypass).
+        """
+        action_name = getattr(self, "action", None)
+        if action_name == "test" or (
+            action_name in ("config", "update_config") and self.request.method not in SAFE_METHODS
+        ):
+            return [HasSystemManagePermission()]
+        return super().get_permissions()
 
     @extend_schema(summary="Get notification config", responses={200: NotificationConfigSerializer})
     @action(detail=False, methods=["get"])
@@ -407,18 +453,24 @@ class NotificationViewSet(viewsets.ViewSet):
         if not config.enabled:
             return Response({"success": False, "message": "Notifications are disabled", "servers_notified": 0})
 
-        title = request.data.get("title", "SkysPy Test Notification")
-        message = request.data.get("message", "This is a test notification from SkysPy.")
+        title = str(request.data.get("title") or "SkysPy Test Notification")[:200]
+        message = str(request.data.get("message") or "This is a test notification from SkysPy.")[:2000]
+
+        urls = [u.strip() for u in config.apprise_urls.split(";") if u.strip()]
+        # SSRF gate: refuse the whole test if any configured target is blocked.
+        if any(_delivery_blocked(u) for u in urls):
+            return Response(
+                {"success": False, "message": "A configured URL targets a blocked address", "servers_notified": 0},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         try:
             import apprise
 
             apobj = apprise.Apprise()
 
-            for url in config.apprise_urls.split(";"):
-                url = url.strip()
-                if url:
-                    apobj.add(url)
+            for url in urls:
+                apobj.add(url)
 
             result = apobj.notify(title=title, body=message, notify_type=apprise.NotifyType.INFO)
 
@@ -446,7 +498,7 @@ class NotificationViewSet(viewsets.ViewSet):
         except Exception as e:  # broad: apprise notify spans dozens of backends with unknowable failure modes
             logger.error(f"Failed to send test notification: {e}")
             return Response(
-                {"success": False, "message": str(e), "servers_notified": 0},
+                {"success": False, "message": "Failed to send notification", "servers_notified": 0},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 

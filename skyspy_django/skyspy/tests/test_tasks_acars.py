@@ -571,3 +571,60 @@ class AcarsMessageModelTest(TestCase):
         self.assertEqual(msg.decoded["type"], "CPDLC")
         self.assertEqual(msg.decoded["nested"]["key"], "value")
         self.assertEqual(msg.decoded["list"], [1, 2, 3])
+
+
+# =============================================================================
+# Regression: the catch-up decode queue must not be starved
+# =============================================================================
+
+
+@pytest.mark.django_db
+class TestDecodeQueueStarvation:
+    """Empty-text frames and permanently failing messages used to stay
+    decoded=NULL, so the 50 oldest of them were re-queued every cycle forever and
+    the queue never reached a real missed message."""
+
+    @patch("skyspy.tasks.acars.decode_acars_message")
+    @patch("skyspy.tasks.acars.libacars_is_available", return_value=True)
+    def test_empty_string_text_is_not_queued(self, _mock_available, mock_decode):
+        now = timezone.now()
+        # 60 old text-less frames (stored as "" by the listener), older than the real one
+        for i in range(60):
+            AcarsMessage.objects.create(
+                icao_hex=f"EMP{i:03d}",
+                source="acars",
+                label="H1",
+                text="",
+                timestamp=now - timedelta(hours=2, seconds=i),
+            )
+        real = AcarsMessage.objects.create(
+            icao_hex="REAL01",
+            source="acars",
+            label="H1",
+            text="REAL MESSAGE BODY",
+            timestamp=now - timedelta(minutes=1),
+        )
+
+        process_acars_decode_queue()
+
+        queued_ids = [call.args[0] for call in mock_decode.delay.call_args_list]
+        assert queued_ids == [real.id]
+
+    @patch("skyspy.tasks.acars.decode_message_text", side_effect=RuntimeError("libacars blew up"))
+    def test_exhausted_retries_mark_message_attempted(self, _mock_decode):
+        message = AcarsMessage.objects.create(icao_hex="FAIL01", source="acars", label="H1", text="poison message")
+
+        # retries == max_retries: the task is on its final attempt
+        decode_acars_message.apply(args=[message.id], retries=decode_acars_message.max_retries)
+
+        message.refresh_from_db()
+        assert message.decoded == {}
+
+    @patch("skyspy.tasks.acars.decode_acars_message")
+    @patch("skyspy.tasks.acars.libacars_is_available", return_value=True)
+    def test_attempted_message_is_not_requeued(self, _mock_available, mock_decode):
+        AcarsMessage.objects.create(icao_hex="DONE01", source="acars", label="H1", text="poison message", decoded={})
+
+        process_acars_decode_queue()
+
+        mock_decode.delay.assert_not_called()

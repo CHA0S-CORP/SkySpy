@@ -294,24 +294,61 @@ class TemplateEngine:
         Returns:
             Context dict suitable for render()
         """
-        aircraft = event_data.get("aircraft", {})
+        # Real safety events (services/safety.py) carry telemetry under
+        # "aircraft_snapshot" (readsb field names) + "details", not "aircraft";
+        # fall back to those so altitude/squawk/position templates render.
+        aircraft = event_data.get("aircraft") or event_data.get("aircraft_snapshot") or {}
+        details = event_data.get("details") or {}
+        if not isinstance(aircraft, dict):
+            aircraft = {}
+        if not isinstance(details, dict):
+            details = {}
         ts = timestamp or datetime.utcnow()
+
+        def _first(*values):
+            for v in values:
+                if v is not None:
+                    return v
+            return None
+
+        event_type = event_data.get("event_type", "") or ""
+        message = event_data.get("message", "") or ""
+        latitude = _first(aircraft.get("lat"), details.get("lat"))
+        longitude = _first(aircraft.get("lon"), details.get("lon"))
 
         context = {
             # Event info
-            "event_type": event_data.get("event_type", ""),
-            "event_message": event_data.get("message", ""),
+            "event_type": event_type,
+            "event_message": message,
+            # "message" / "rule_name" mirror the alert context so the default
+            # title/body and alert-oriented templates still say WHAT happened
+            # instead of rendering blank for a safety event.
+            "message": message,
+            "rule_name": str(event_type).replace("_", " ").title() if event_type else "Safety Event",
             "severity": event_data.get("severity", "warning"),
             "priority": event_data.get("severity", "warning"),  # Alias
             # Aircraft data
-            "icao": event_data.get("icao_hex", "") or aircraft.get("hex", ""),
+            "icao": event_data.get("icao_hex", "") or event_data.get("icao", "") or aircraft.get("hex", ""),
             "callsign": event_data.get("callsign") or aircraft.get("flight"),
             "flight": event_data.get("callsign") or aircraft.get("flight"),
-            "altitude": aircraft.get("alt"),
-            "speed": aircraft.get("gs"),
-            "vertical_rate": aircraft.get("vr"),
-            "squawk": aircraft.get("squawk"),
+            "altitude": _first(
+                aircraft.get("alt"), aircraft.get("alt_baro"), details.get("altitude"), aircraft.get("alt_geom")
+            ),
+            "speed": _first(aircraft.get("gs"), details.get("gs")),
+            "vertical_rate": _first(
+                aircraft.get("vr"),
+                aircraft.get("baro_rate"),
+                details.get("vertical_rate"),
+                details.get("current_vs"),
+                details.get("vr"),
+            ),
+            "squawk": _first(event_data.get("squawk"), aircraft.get("squawk"), details.get("squawk")),
             "distance": aircraft.get("distance_nm"),
+            "heading": _first(aircraft.get("track"), details.get("track")),
+            "latitude": latitude,
+            "longitude": longitude,
+            "lat": latitude,
+            "lon": longitude,
             # Full data
             "aircraft": aircraft,
             "event": event_data,

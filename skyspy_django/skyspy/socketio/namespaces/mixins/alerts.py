@@ -76,6 +76,46 @@ class AlertHandlerMixin:
             return qs
         return qs.filter(Q(owner=user) | Q(visibility="public") | Q(visibility="shared")).distinct()
 
+    @staticmethod
+    def _visible_channel_ids(channel_ids, user) -> list:
+        """Keep only channel ids the user may attach (their own or global).
+
+        Without this a rule could be wired to another user's private channel
+        just by guessing its id.
+        """
+        from skyspy.socketio.namespaces.mixins.notifications import visible_channels_for_user
+
+        if not isinstance(channel_ids, (list, tuple)):
+            return []
+        try:
+            return list(visible_channels_for_user(user).filter(id__in=channel_ids).values_list("id", flat=True))
+        except (ValueError, TypeError):
+            # non-numeric ids from the client
+            return []
+
+    @staticmethod
+    def _scope_history_for_user(queryset, user):
+        """Restrict an AlertHistory queryset to what ``user`` may see.
+
+        Mirrors the REST AlertHistoryViewSet.get_queryset ownership rules:
+        superusers see everything; a signed-in user sees alerts addressed to
+        them, from their own rules, from rules they subscribe to, and from
+        public rules; anonymous sessions see public-rule and owner-less-rule
+        alerts only.
+        """
+        from django.db.models import Q
+
+        from skyspy.models import AlertSubscription
+
+        if user is None or not getattr(user, "is_authenticated", False):
+            return queryset.filter(Q(rule__visibility="public") | Q(rule__owner__isnull=True))
+        if user.is_superuser:
+            return queryset
+        subscribed_rule_ids = AlertSubscription.objects.filter(user=user).values_list("rule_id", flat=True)
+        return queryset.filter(
+            Q(user=user) | Q(rule__owner=user) | Q(rule_id__in=subscribed_rule_ids) | Q(rule__visibility="public")
+        )
+
     @sync_to_async
     def _get_alert_rules(self, params: dict):
         """Get alert rules visible to the requesting user."""
@@ -121,7 +161,7 @@ class AlertHandlerMixin:
         rule = AlertRule.objects.create(**create_kwargs)
         channel_ids = params.get("notification_channels")
         if channel_ids:
-            rule.notification_channels.set(channel_ids)
+            rule.notification_channels.set(self._visible_channel_ids(channel_ids, user))
         return {
             "id": str(rule.id),
             "name": rule.name,
@@ -164,6 +204,18 @@ class AlertHandlerMixin:
         if "conditions" in params:
             rule.conditions = params["conditions"]
             update_fields.append("conditions")
+            # The builder expresses the whole rule as condition groups. A legacy
+            # simple condition left on the row would still be ANDed with them
+            # (services/alerts.py::_check_rule), so the edited rule could never
+            # match what the editor shows. Drop it once real groups are saved.
+            conditions = params["conditions"]
+            has_groups = isinstance(conditions, dict) and any(
+                isinstance(g, dict) and g.get("conditions") for g in conditions.get("groups") or []
+            )
+            if has_groups and (rule.rule_type or rule.value):
+                rule.rule_type = None
+                rule.value = None
+                update_fields.extend(["rule_type", "value"])
         if "cooldown_minutes" in params:
             rule.cooldown_minutes = params["cooldown_minutes"]
             update_fields.append("cooldown_minutes")
@@ -182,7 +234,9 @@ class AlertHandlerMixin:
             rule.save(update_fields=update_fields)
 
         if "notification_channels" in params:
-            rule.notification_channels.set(params["notification_channels"] or [])
+            rule.notification_channels.set(
+                self._visible_channel_ids(params["notification_channels"] or [], params.get("_user"))
+            )
 
         return {
             "id": str(rule.id),
@@ -237,7 +291,7 @@ class AlertHandlerMixin:
 
     @sync_to_async
     def _get_alert_snapshot(self, params: dict):
-        """Get recent alert history."""
+        """Get recent alert history visible to the requesting user."""
         from skyspy.models import AlertHistory
 
         hours = parse_int_param(params.get("hours"), 24, min_val=1, max_val=168)
@@ -246,7 +300,10 @@ class AlertHandlerMixin:
         cutoff = timezone.now() - timedelta(hours=hours)
 
         alerts = []
-        for alert in AlertHistory.objects.filter(triggered_at__gte=cutoff).order_by("-triggered_at")[:limit]:
+        history = self._scope_history_for_user(
+            AlertHistory.objects.filter(triggered_at__gte=cutoff), params.get("_user")
+        )
+        for alert in history.order_by("-triggered_at")[:limit]:
             alerts.append(
                 {
                     "id": str(alert.id),

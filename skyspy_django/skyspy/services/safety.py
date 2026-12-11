@@ -581,6 +581,14 @@ class SafetyMonitor:
                     "last_seen": ts,
                     "acknowledged": row.acknowledged,
                 }
+                # Squawk events are resolved by comparing the event's top-level
+                # "squawk" with the code currently transmitted (see
+                # _resolve_cleared_squawk_events). Restore it from the persisted
+                # details - without it a rehydrated 7700 looks "cleared" on the
+                # first cycle and is resolved + re-raised as a duplicate.
+                details = row.details if isinstance(row.details, dict) else {}
+                if details.get("squawk") is not None:
+                    self._active_events[event_id]["squawk"] = str(details["squawk"])
                 if row.acknowledged:
                     self._acknowledged_events.add(event_id)
         if rows:
@@ -623,6 +631,11 @@ class SafetyMonitor:
                 # Squawk events re-detect identically every cycle — comparing
                 # severity+message keeps those from spamming updates.
                 result["_changed"] = old_severity != existing.get("severity") or old_message != existing.get("message")
+                # Severity got WORSE (e.g. warning -> critical): the caller
+                # re-notifies, since the original push understated the event.
+                result["_escalated"] = SEVERITY_RANK.get(existing.get("severity"), 0) > SEVERITY_RANK.get(
+                    old_severity, 0
+                )
                 return result, False
             else:
                 # New event
@@ -632,6 +645,22 @@ class SafetyMonitor:
                 event["acknowledged"] = False
                 self._active_events[event_id] = event
                 return event.copy(), True  # Return copy to avoid race conditions
+
+    def _touch_active_event(self, event_type: str, icao: str, icao_2: str | None = None) -> None:
+        """Refresh last_seen on an active event that is still being detected.
+
+        The trigger cooldown (EVENT_COOLDOWN) only gates re-emitting/re-notifying
+        an event; it must not stop a still-ongoing condition from counting as
+        "seen". Without this, a sustained conflict expires after
+        TRANSIENT_EVENT_EXPIRY (< EVENT_COOLDOWN) while still active and is then
+        re-created as a brand-new event (new DB row + push) every cooldown.
+        Thread-safe.
+        """
+        event_id = self._generate_event_id(event_type, icao, icao_2)
+        with self._events_lock:
+            existing = self._active_events.get(event_id)
+            if existing is not None:
+                existing["last_seen"] = time.time()
 
     def find_event_by_db_id(self, db_id: int) -> str | None:
         """Find an active event's string ID by its database ID. Thread-safe."""
@@ -1145,12 +1174,17 @@ class SafetyMonitor:
         for e in events:
             stored, created = self._store_event(e)
             changed = stored.pop("_changed", False)
+            escalated = stored.pop("_escalated", False)
             stored_events.append(stored)
             if created:
                 self._store_and_broadcast_event(e)
             elif changed:
                 self._update_db_event(stored)
                 self.broadcast_event_updated(stored)
+                if escalated:
+                    # A worsening event (warning -> critical) must page again:
+                    # the push sent at first detection understated it.
+                    self._dispatch_notifications(stored)
 
         return stored_events
 
@@ -1299,6 +1333,10 @@ class SafetyMonitor:
                 }
             )
             self._mark_event_triggered("extreme_vs", icao)
+        elif severity is not None:
+            # Still diving/climbing but inside the cooldown: keep the active
+            # event alive so it doesn't expire and re-fire as a new event.
+            self._touch_active_event("extreme_vs", icao)
 
         # VS reversal detection (potential TCAS RA). Gated per profile: fighters,
         # rotorcraft, gliders, light GA and UAVs reverse vertical speed as normal
@@ -1353,7 +1391,12 @@ class SafetyMonitor:
                     )
 
                     if is_tcas_ra and profile.tcas_ra and self._can_trigger_event("tcas_ra", icao):
-                        msg = f"TCAS RA suspected: {display_name} VS reversed from {prev_vs:+d} to {current_vs:+d} fpm"
+                        # :+.0f (not :+d) - geom_rate / some feeds deliver float rates, and
+                        # :+d raises ValueError on a float, aborting the whole cycle.
+                        msg = (
+                            f"TCAS RA suspected: {display_name} VS reversed from "
+                            f"{prev_vs:+.0f} to {current_vs:+.0f} fpm"
+                        )
                         events.append(
                             {
                                 "event_type": "tcas_ra",
@@ -1395,7 +1438,7 @@ class SafetyMonitor:
                             and not (self.SUPPRESS_LOW_SEVERITY and severity == "low")
                             and self._can_trigger_event("vs_reversal", icao)
                         ):
-                            msg = f"VS reversal: {display_name} {prev_vs:+d} → {current_vs:+d} fpm"
+                            msg = f"VS reversal: {display_name} {prev_vs:+.0f} → {current_vs:+.0f} fpm"
                             events.append(
                                 {
                                     "event_type": "vs_reversal",
@@ -1533,7 +1576,13 @@ class SafetyMonitor:
                 # separating is not a conflict). Pairs without kinematics
                 # (missing gs/track) can't be assessed, so they fall through on
                 # current geometry.
-                if dist_nm > self.ALWAYS_ALERT_RADIUS_NM and has_kinematics and not converging:
+                # The always-alert floor must stay strictly BELOW the (class-scaled)
+                # proximity gate, or this divergence gate is unreachable: a small
+                # admin-set proximity_nm times a 0.4 class scale can drop prox_gate
+                # to/below ALWAYS_ALERT_RADIUS_NM. Cap the floor at 75% of the gate
+                # (a no-op at the default 0.5nm, where the smallest gate is 0.2nm).
+                always_alert_nm = min(self.ALWAYS_ALERT_RADIUS_NM, prox_gate * 0.75)
+                if dist_nm > always_alert_nm and has_kinematics and not converging:
                     continue
 
                 # Assess at the predicted closest approach when converging,
@@ -1672,6 +1721,10 @@ class SafetyMonitor:
                         }
                     )
                     self._mark_event_triggered("proximity_conflict", icao1, icao2)
+                else:
+                    # Conflict still detected but inside the cooldown: keep the
+                    # active event alive (see _touch_active_event).
+                    self._touch_active_event("proximity_conflict", icao1, icao2)
 
         return events
 
@@ -1749,9 +1802,12 @@ class SafetyMonitor:
         # Broadcast new event to WebSocket clients
         self._broadcast_event("safety_event", event)
 
-        # Route to the notification pipeline (Discord/Slack/ntfy/... via
-        # Apprise) — this is the only path that produces push notifications
-        # for emergency squawks, TCAS RAs, and proximity conflicts.
+        self._dispatch_notifications(event)
+
+    def _dispatch_notifications(self, event: dict):
+        """Route an event to the notification pipeline (Discord/Slack/ntfy/...
+        via Apprise) — the only path that produces push notifications for
+        emergency squawks, TCAS RAs, and proximity conflicts."""
         try:
             from skyspy.services.notification_dispatcher import notification_dispatcher
 

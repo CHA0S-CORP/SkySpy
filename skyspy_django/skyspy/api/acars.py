@@ -14,6 +14,7 @@ from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
+from skyspy.api.params import parse_int
 from skyspy.api.throttles import ExternalLookupRateThrottle
 from skyspy.auth.authentication import APIKeyAuthentication, OptionalJWTAuthentication
 from skyspy.auth.permissions import CanUseLLM, FeatureBasedPermission
@@ -95,12 +96,14 @@ class AcarsViewSet(viewsets.ReadOnlyModelViewSet):
         """Apply query filters."""
         queryset = super().get_queryset()
 
-        # Time range filter
-        hours = self.request.query_params.get("hours", 24)
-        try:
-            hours = int(hours)
-        except ValueError:
-            hours = 24
+        # Time range filter — list-style actions only. Detail routes (retrieve,
+        # ai-summary, ai-analysis, ...) look a message up by id; applying the
+        # 24h default there 404s any message older than a day, which breaks
+        # deep-links and the History -> ACARS detail view.
+        if self.kwargs.get(self.lookup_url_kwarg or self.lookup_field) is not None:
+            return queryset.order_by("-timestamp")
+
+        hours = parse_int(self.request.query_params, "hours", 24, min_value=1, max_value=24 * 365)
 
         cutoff = timezone.now() - timedelta(hours=hours)
         queryset = queryset.filter(timestamp__gte=cutoff)
@@ -130,7 +133,8 @@ class AcarsViewSet(viewsets.ReadOnlyModelViewSet):
         limit = request.query_params.get("limit")
         if limit:
             try:
-                queryset = queryset[: int(limit)]
+                # Bounded: a negative slice raises and an unbounded one dumps the table.
+                queryset = queryset[: max(1, min(int(limit), 5000))]
                 serializer = self.get_serializer(queryset, many=True)
                 return Response(
                     {
@@ -341,11 +345,7 @@ class AcarsViewSet(viewsets.ReadOnlyModelViewSet):
         - Messages grouped by category (OOOI, weather, position, etc.)
         - Top frequencies
         """
-        try:
-            hours = int(request.query_params.get("hours", 24))
-            hours = min(hours, 720)  # Cap at 30 days
-        except (ValueError, TypeError):
-            hours = 24
+        hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=720)
         use_cache = request.query_params.get("use_cache", "true").lower() == "true"
 
         # Try cached stats for default time range
@@ -378,16 +378,8 @@ class AcarsViewSet(viewsets.ReadOnlyModelViewSet):
         - Total message count
         - Unique flight callsigns
         """
-        try:
-            hours = int(request.query_params.get("hours", 24))
-            hours = min(hours, 720)  # Cap at 30 days
-        except (ValueError, TypeError):
-            hours = 24
-        try:
-            limit = int(request.query_params.get("limit", 20))
-            limit = min(limit, 1000)  # Cap at 1000
-        except (ValueError, TypeError):
-            limit = 20
+        hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=720)
+        limit = parse_int(request.query_params, "limit", 20, min_value=0, max_value=1000)
         use_cache = request.query_params.get("use_cache", "true").lower() == "true"
 
         # Try cached stats for default parameters
@@ -415,11 +407,7 @@ class AcarsViewSet(viewsets.ReadOnlyModelViewSet):
 
         Quick overview with key metrics for dashboard display.
         """
-        try:
-            hours = int(request.query_params.get("hours", 24))
-            hours = min(hours, 720)  # Cap at 30 days
-        except (ValueError, TypeError):
-            hours = 24
+        hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=720)
         stats = get_acars_summary_stats(hours=hours)
         return Response(stats)
 
@@ -449,11 +437,7 @@ class AcarsViewSet(viewsets.ReadOnlyModelViewSet):
         - Peak activity times
         - Hourly distribution across all days
         """
-        try:
-            hours = int(request.query_params.get("hours", 24))
-            hours = min(hours, 720)  # Cap at 30 days
-        except (ValueError, TypeError):
-            hours = 24
+        hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=720)
         interval = request.query_params.get("interval", "hour")
         use_cache = request.query_params.get("use_cache", "true").lower() == "true"
 
@@ -483,11 +467,7 @@ class AcarsViewSet(viewsets.ReadOnlyModelViewSet):
         Shows how different message types (OOOI, weather, position reports, etc.)
         are distributed throughout the day.
         """
-        try:
-            hours = int(request.query_params.get("hours", 24))
-            hours = min(hours, 720)  # Cap at 30 days
-        except (ValueError, TypeError):
-            hours = 24
+        hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=720)
         trends = calculate_acars_category_trends(hours=hours)
         return Response(trends)
 
@@ -514,15 +494,7 @@ class AcarsViewSet(viewsets.ReadOnlyModelViewSet):
         - Weather content breakdown (METAR, TAF, PIREP, etc.)
         - Detected message patterns (position reports, flight plans, fuel data, etc.)
         """
-        try:
-            hours = int(request.query_params.get("hours", 24))
-            hours = min(hours, 720)  # Cap at 30 days
-        except (ValueError, TypeError):
-            hours = 24
-        try:
-            limit = int(request.query_params.get("limit", 20))
-            limit = min(limit, 1000)  # Cap at 1000
-        except (ValueError, TypeError):
-            limit = 20
+        hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=720)
+        limit = parse_int(request.query_params, "limit", 20, min_value=0, max_value=1000)
         analysis = calculate_free_text_analysis(hours=hours, limit=limit)
         return Response(analysis)

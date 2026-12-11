@@ -9,6 +9,7 @@ Provides Celery tasks for:
 """
 
 import logging
+import math
 
 from celery import shared_task
 from django.conf import settings
@@ -277,7 +278,12 @@ def _feeder_weather_bbox() -> str:
         return _CONUS_BBOX
     radius_nm = getattr(settings, "GEODATA_FETCH_RADIUS_NM", 250) or 250
     deg = radius_nm / 60.0
-    return f"{feeder_lat - deg},{feeder_lon - deg},{feeder_lat + deg},{feeder_lon + deg}"
+    # A degree of longitude shrinks by cos(lat): without the correction the box
+    # is too narrow east-west away from the equator (only ~half the radius at 60N).
+    lon_deg = min(deg / max(math.cos(math.radians(float(feeder_lat))), 0.1), 180.0)
+    min_lat = max(feeder_lat - deg, -90.0)
+    max_lat = min(feeder_lat + deg, 90.0)
+    return f"{min_lat},{feeder_lon - lon_deg},{max_lat},{feeder_lon + lon_deg}"
 
 
 @shared_task(bind=True, max_retries=3)

@@ -181,10 +181,12 @@ def poll_aircraft(self):
             # Normalize field names
             ac["hex"] = ac.get("hex", "").upper()
             ac["flight"] = ac.get("flight", "").strip() if ac.get("flight") else None
-            ac["alt"] = ac.get("alt_baro") or ac.get("alt_geom")
+            # `is None` selection, not `or`: 0 is a real value (level flight
+            # has baro_rate 0) and must not fall through to the geometric one.
+            ac["alt"] = ac.get("alt_baro") if ac.get("alt_baro") is not None else ac.get("alt_geom")
             ac["gs"] = ac.get("gs")
-            ac["vr"] = ac.get("baro_rate") or ac.get("geom_rate")
-            ac["military"] = ac.get("dbFlags", 0) & 1 == 1
+            ac["vr"] = ac.get("baro_rate") if ac.get("baro_rate") is not None else ac.get("geom_rate")
+            ac["military"] = (ac.get("dbFlags") or 0) & 1 == 1
             ac["emergency"] = ac.get("squawk") in ("7500", "7600", "7700")
 
         # Tag non-ICAO (~) duplicates against real ICAO tracks (same helper as
@@ -352,11 +354,13 @@ def store_aircraft_sightings(aircraft_data: list):
                 squawk=ac.get("squawk"),
                 latitude=ac.get("lat"),
                 longitude=ac.get("lon"),
-                altitude_baro=ac.get("alt_baro"),
-                altitude_geom=ac.get("alt_geom"),
+                # readsb reports alt_baro "ground" for on-ground aircraft; the
+                # raw string would fail the IntegerField and the whole batch.
+                altitude_baro=_safe_altitude(ac.get("alt_baro")),
+                altitude_geom=_safe_altitude(ac.get("alt_geom")),
                 ground_speed=ac.get("gs"),
                 track=ac.get("track"),
-                vertical_rate=ac.get("baro_rate") or ac.get("geom_rate"),
+                vertical_rate=ac.get("baro_rate") if ac.get("baro_rate") is not None else ac.get("geom_rate"),
                 distance_nm=ac.get("distance_nm"),
                 rssi=ac.get("rssi"),
                 category=ac.get("category"),
@@ -382,6 +386,30 @@ def update_aircraft_sessions_from_cache():
     aircraft_data = cache.get("current_aircraft", [])
     if aircraft_data:
         update_aircraft_sessions(aircraft_data)
+
+    _refresh_live_positions_from_cache(aircraft_data)
+
+
+def _refresh_live_positions_from_cache(aircraft_data: list):
+    """Keep live_aircraft_positions (map clustering) fed when NOT streaming.
+
+    The stream's cold path (flush_stream_to_database) upserts and prunes that
+    table, but in polling mode nothing did, so the zoomed-out cluster map was
+    always empty. This runs on the cold path (this periodic `database`-queue
+    task), never in poll_aircraft itself. While the stream is active it owns
+    the table, so this is a no-op then. With an empty cache it still prunes, so
+    positions expire when the feeder goes away.
+    """
+    if settings.AIRCRAFT_STREAM_ENABLED and cache.get("aircraft_stream_active"):
+        return
+
+    from skyspy.tasks.aircraft_stream import _upsert_live_positions
+
+    try:
+        _upsert_live_positions(aircraft_data or [])
+    except (DatabaseError, ValueError, TypeError) as e:
+        # ValueError/TypeError: malformed feed values building the geometry
+        logger.warning(f"Live position refresh failed: {e}")
 
 
 def _safe_altitude(value):

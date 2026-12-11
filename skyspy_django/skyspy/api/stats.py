@@ -93,16 +93,7 @@ class TrackingQualityViewSet(viewsets.ViewSet):
     @action(detail=False, methods=["get"], url_path="gaps")
     def coverage_gaps(self, request):
         """Get detailed coverage gaps analysis."""
-        try:
-            hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=8760)
-            hours = min(hours, 720)  # Cap at 30 days
-        except (ValueError, TypeError):
-            hours = 24
-        try:
-            limit = int(request.query_params.get("limit", 100))
-            limit = min(limit, 1000)  # Cap at 1000
-        except (ValueError, TypeError):
-            limit = 100
+        hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=720)  # cap 30 days
 
         try:
             gaps = get_coverage_gaps_analysis(hours=hours)
@@ -165,8 +156,8 @@ class TrackingQualityViewSet(viewsets.ViewSet):
                 if gap_seconds > COVERAGE_GAP_THRESHOLD:
                     gaps.append(
                         {
-                            "start": prev_time.isoformat() + "Z",
-                            "end": timestamp.isoformat() + "Z",
+                            "start": prev_time.isoformat().replace("+00:00", "Z"),
+                            "end": timestamp.isoformat().replace("+00:00", "Z"),
                             "duration_seconds": int(gap_seconds),
                         }
                     )
@@ -199,8 +190,8 @@ class TrackingQualityViewSet(viewsets.ViewSet):
                 "icao_hex": session.icao_hex,
                 "callsign": session.callsign,
                 "session": {
-                    "first_seen": session.first_seen.isoformat() + "Z",
-                    "last_seen": session.last_seen.isoformat() + "Z",
+                    "first_seen": session.first_seen.isoformat().replace("+00:00", "Z"),
+                    "last_seen": session.last_seen.isoformat().replace("+00:00", "Z"),
                     "duration_minutes": round(duration_min, 1),
                     "total_positions": session.total_positions,
                 },
@@ -280,11 +271,7 @@ class EngagementViewSet(viewsets.ViewSet):
         """Get most watched aircraft."""
         from django.db.models import Count, Sum
 
-        try:
-            limit = int(request.query_params.get("limit", 20))
-            limit = min(limit, 1000)  # Cap at 1000
-        except (ValueError, TypeError):
-            limit = 20
+        limit = parse_int(request.query_params, "limit", 20, min_value=0, max_value=1000)
 
         most_favorited = list(
             AircraftFavorite.objects.values("icao_hex", "registration")
@@ -349,11 +336,7 @@ class EngagementViewSet(viewsets.ViewSet):
             min_sessions = min(min_sessions, 100)  # Cap at 100
         except (ValueError, TypeError):
             min_sessions = 2
-        try:
-            limit = int(request.query_params.get("limit", 30))
-            limit = min(limit, 1000)  # Cap at 1000
-        except (ValueError, TypeError):
-            limit = 30
+        limit = parse_int(request.query_params, "limit", 30, min_value=0, max_value=1000)
 
         cutoff = timezone.now() - timedelta(hours=hours)
 
@@ -383,8 +366,12 @@ class EngagementViewSet(viewsets.ViewSet):
                     "registration": info.registration if info else None,
                     "session_count": rv["session_count"],
                     "total_positions": rv["total_positions"],
-                    "first_session": rv["first_session"].isoformat() + "Z" if rv["first_session"] else None,
-                    "last_session": rv["last_session"].isoformat() + "Z" if rv["last_session"] else None,
+                    "first_session": rv["first_session"].isoformat().replace("+00:00", "Z")
+                    if rv["first_session"]
+                    else None,
+                    "last_session": rv["last_session"].isoformat().replace("+00:00", "Z")
+                    if rv["last_session"]
+                    else None,
                     "aircraft_type": info.type_code if info else None,
                     "operator": info.operator if info else None,
                 }
@@ -426,11 +413,7 @@ class EngagementViewSet(viewsets.ViewSet):
             hours = min(hours, 720)  # Cap at 30 days
         except (ValueError, TypeError):
             hours = 24
-        try:
-            limit = int(request.query_params.get("limit", 10))
-            limit = min(limit, 1000)  # Cap at 1000
-        except (ValueError, TypeError):
-            limit = 10
+        limit = parse_int(request.query_params, "limit", 10, min_value=0, max_value=1000)
 
         cutoff = timezone.now() - timedelta(hours=hours)
 
@@ -450,7 +433,7 @@ class EngagementViewSet(viewsets.ViewSet):
         for h in hourly_data:
             peak_periods.append(
                 {
-                    "hour": h["hour"].isoformat() + "Z" if h["hour"] else None,
+                    "hour": h["hour"].isoformat().replace("+00:00", "Z") if h["hour"] else None,
                     "unique_aircraft": h["unique_aircraft"],
                     "position_count": h["position_count"],
                     "military_count": h["military_count"],
@@ -486,6 +469,9 @@ class FavoritesViewSet(viewsets.ViewSet):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [FeatureBasedPermission]
+    # Deliberately anonymous in AUTH_MODE=public: favorites are scoped to the
+    # caller's own user or browser session key.
+    allow_anonymous_write = True
 
     @extend_schema(
         summary="List user favorites", description="Get list of favorited aircraft for the current user/session"
@@ -516,10 +502,10 @@ class FavoritesViewSet(viewsets.ViewSet):
                     "callsign": fav.callsign,
                     "notes": fav.notes,
                     "times_seen": fav.times_seen,
-                    "last_seen_at": fav.last_seen_at.isoformat() + "Z" if fav.last_seen_at else None,
+                    "last_seen_at": fav.last_seen_at.isoformat().replace("+00:00", "Z") if fav.last_seen_at else None,
                     "total_tracking_minutes": round(fav.total_tracking_minutes, 1),
                     "notify_on_detection": fav.notify_on_detection,
-                    "created_at": fav.created_at.isoformat() + "Z",
+                    "created_at": fav.created_at.isoformat().replace("+00:00", "Z"),
                     "aircraft_info": {
                         "type_code": info.type_code if info else None,
                         "type_name": info.type_name if info else None,
@@ -764,11 +750,7 @@ class FlightPatternsViewSet(viewsets.ViewSet):
             hours = min(hours, 720)  # Cap at 30 days
         except (ValueError, TypeError):
             hours = 24
-        try:
-            limit = int(request.query_params.get("limit", 25))
-            limit = min(limit, 1000)  # Cap at 1000
-        except (ValueError, TypeError):
-            limit = 25
+        limit = parse_int(request.query_params, "limit", 25, min_value=0, max_value=1000)
         stats = get_flight_patterns_stats()
 
         if stats is None or stats.get("time_range_hours") != hours:

@@ -676,20 +676,39 @@ class StatsHandlerMixin:
         hours = parse_int_param(params.get("hours"), 24, min_val=1, max_val=720)
         cutoff = timezone.now() - timedelta(hours=hours)
 
-        favorites = (
-            AircraftFavorite.objects.filter(created_at__gte=cutoff).select_related("user").order_by("-created_at")[:50]
-        )
+        # Favourites are personal (hex + private nickname): only the requesting
+        # user's own rows are returned. Anonymous sessions have none. DEV_MODE
+        # keeps the unscoped view for local development.
+        from skyspy.auth.permissions import _dev_bypass
+
+        user = params.get("_user")
+        queryset = AircraftFavorite.objects.filter(created_at__gte=cutoff)
+        if not _dev_bypass():
+            if user is None or not getattr(user, "is_authenticated", False):
+                queryset = queryset.none()
+            else:
+                queryset = queryset.filter(user=user)
+
+        favorites = list(queryset.order_by("-created_at")[:50])
 
         return {
             "favorites": [
                 {
                     "icao_hex": f.icao_hex,
-                    "nickname": f.nickname,
+                    # AircraftFavorite has no nickname column (reading it raised
+                    # AttributeError); keep the key as a display label and expose
+                    # the real fields alongside it.
+                    "nickname": f.registration or f.callsign,
+                    "registration": f.registration,
+                    "callsign": f.callsign,
+                    "notes": f.notes,
+                    "times_seen": f.times_seen,
+                    "last_seen_at": f.last_seen_at.isoformat() if f.last_seen_at else None,
                     "created_at": f.created_at.isoformat() if f.created_at else None,
                 }
                 for f in favorites
             ],
-            "count": favorites.count() if hasattr(favorites, "count") else len(favorites),
+            "count": len(favorites),
             "hours": hours,
         }
 

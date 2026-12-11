@@ -7,9 +7,23 @@ from django.core.cache import cache
 from skyspy.tasks.turbulence import CACHE_KEY_BY_HEX
 
 
-def test_turbulence_point_requires_coords(api_client):
+def test_turbulence_point_defaults_to_feeder(api_client, monkeypatch, settings):
+    """With no point given the endpoint assesses the receiver location."""
+    seen = {}
+
+    def fake(lat, lon, alt):
+        seen["point"] = (lat, lon, alt)
+        return {"score": 0, "level": "none"}
+
+    monkeypatch.setattr("skyspy.services.turbulence.assess_turbulence", fake)
     resp = api_client.get("/api/v1/aviation/turbulence/")
-    assert resp.status_code == 400
+    assert resp.status_code == 200
+    assert seen["point"] == (float(settings.FEEDER_LAT), float(settings.FEEDER_LON), None)
+
+
+def test_turbulence_point_rejects_partial_or_bad_coords(api_client):
+    assert api_client.get("/api/v1/aviation/turbulence/?lat=34.0").status_code == 400
+    assert api_client.get("/api/v1/aviation/turbulence/?lat=abc&lon=def").status_code == 400
 
 
 def test_turbulence_point(api_client, monkeypatch):

@@ -45,6 +45,33 @@ RETRY_DELAY = 0.5
 # =============================================================================
 
 
+# Hard cap on one downloaded image. Photo URLs come from third-party APIs
+# (planespotters/airport-data/hexdb/flickr/Wikimedia); nothing legitimate is near
+# this, and without a cap a huge or endless response is buffered into memory and
+# then written to the cache/S3.
+MAX_PHOTO_BYTES = 20 * 1024 * 1024
+
+
+class PhotoTooLargeError(ValueError):
+    """A photo response exceeded MAX_PHOTO_BYTES (never retried)."""
+
+
+def _content_length(headers) -> int | None:
+    """Declared Content-Length as an int, or None when absent/garbled."""
+    try:
+        raw = headers.get("content-length")
+        return int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_wikimedia_url(url: str) -> bool:
+    from urllib.parse import urlparse
+
+    host = (urlparse(url).hostname or "").lower()
+    return host.endswith((".wikimedia.org", ".wikipedia.org")) or host in ("wikimedia.org", "wikipedia.org")
+
+
 def _is_retryable_photo_error(exc: BaseException) -> bool:
     """Retry network/timeout errors and 5xx responses, never other 4xx (401/403/404/429)."""
     if isinstance(exc, httpx.HTTPStatusError):
@@ -59,13 +86,43 @@ def _is_retryable_photo_error(exc: BaseException) -> bool:
     reraise=True,
 )
 def _http_get_with_retry(
-    url: str, headers: dict, timeout: float = 15.0, follow_redirects: bool = True
+    url: str,
+    headers: dict,
+    timeout: float = 15.0,
+    follow_redirects: bool = True,
+    max_bytes: int | None = None,
 ) -> httpx.Response:
-    """HTTP GET with retry logic for photo downloads."""
+    """HTTP GET with retry logic for photo downloads.
+
+    With ``max_bytes`` the body is streamed and the download aborted with
+    ``PhotoTooLargeError`` as soon as it exceeds the cap (or a declared
+    Content-Length already does), so an oversized/hostile response is never
+    buffered whole into memory. Not retried — a too-large file stays too large.
+    """
     with httpx.Client(timeout=timeout) as client:
-        response = client.get(url, headers=headers, follow_redirects=follow_redirects)
-        response.raise_for_status()
-        return response
+        if max_bytes is None:
+            response = client.get(url, headers=headers, follow_redirects=follow_redirects)
+            response.raise_for_status()
+            return response
+        with client.stream("GET", url, headers=headers, follow_redirects=follow_redirects) as response:
+            response.raise_for_status()
+            declared = _content_length(response.headers)
+            if declared is not None and declared > max_bytes:
+                raise PhotoTooLargeError(f"declared {declared} bytes > cap {max_bytes}")
+            chunks, total = [], 0
+            for chunk in response.iter_bytes():
+                total += len(chunk)
+                if total > max_bytes:
+                    raise PhotoTooLargeError(f"body exceeded cap {max_bytes} bytes")
+                chunks.append(chunk)
+            # Rebuild a fully-read response (iter_bytes already decoded any
+            # content-encoding, so only the content-type is carried over).
+            return httpx.Response(
+                response.status_code,
+                headers={"content-type": response.headers.get("content-type", "")},
+                content=b"".join(chunks),
+                request=response.request,
+            )
 
 
 def get_cache_dir() -> Path:
@@ -414,13 +471,21 @@ def download_photo(
                 "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
                 "Referer": "https://www.planespotters.net/",
             }
+        elif _is_wikimedia_url(target_url):
+            # Wikimedia's UA policy rejects generic/browser-like agents: it wants a
+            # descriptive UA with contact info (same one web_search already sends).
+            headers = {
+                "User-Agent": getattr(settings, "WEB_SEARCH_USER_AGENT", "")
+                or "skyspy/3 (+https://github.com/skyspy/skyspy)",
+                "Accept": "image/*",
+            }
         else:
             headers = {
                 "User-Agent": "Mozilla/5.0 (compatible; ADS-B API/2.6)",
                 "Accept": "image/*",
             }
 
-        response = _http_get_with_retry(target_url, headers, timeout=timeout)
+        response = _http_get_with_retry(target_url, headers, timeout=timeout, max_bytes=MAX_PHOTO_BYTES)
 
         # Verify it's an image
         content_type = response.headers.get("content-type", "")
@@ -429,6 +494,9 @@ def download_photo(
             return None
 
         data = response.content
+        if not isinstance(data, (bytes, bytearray)) or len(data) > MAX_PHOTO_BYTES:
+            logger.warning(f"Photo for {icao_hex} rejected (missing or over {MAX_PHOTO_BYTES} bytes): {target_url}")
+            return None
 
         # Save to S3 or local filesystem
         if settings.S3_ENABLED:
@@ -442,6 +510,9 @@ def download_photo(
             logger.info(f"Cached photo locally for {icao_hex}: {path}")
             return str(path)
 
+    except PhotoTooLargeError as e:
+        logger.warning(f"Photo for {icao_hex} too large, skipped: {e}")
+        return None
     except httpx.TimeoutException:
         logger.warning(f"Timeout downloading photo for {icao_hex}")
         return None

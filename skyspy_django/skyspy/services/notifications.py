@@ -34,6 +34,9 @@ _BLOCKED_IP_RANGES = [
     ipaddress.ip_network("172.16.0.0/12"),  # Private Class B
     ipaddress.ip_network("192.168.0.0/16"),  # Private Class C
     ipaddress.ip_network("169.254.0.0/16"),  # Link-local
+    # CGNAT / shared address space (RFC 6598) - also the Tailscale tailnet range.
+    # Python's ipaddress does NOT flag this as is_private, so list it explicitly.
+    ipaddress.ip_network("100.64.0.0/10"),
     ipaddress.ip_network("::1/128"),  # IPv6 loopback
     ipaddress.ip_network("fc00::/7"),  # IPv6 private
     ipaddress.ip_network("fe80::/10"),  # IPv6 link-local
@@ -72,22 +75,151 @@ def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return any(ip in blocked_range for blocked_range in _BLOCKED_IP_RANGES)
 
 
+# Apprise schemes whose URL carries an arbitrary HOSTNAME that Apprise will open
+# a connection to. These are SSRF sinks exactly like a bare http(s) webhook
+# (json:// IS an HTTP POST to the named host), so their host is validated the
+# same way. Token-only schemes (discord://, slack://, tgram://, pover://, …)
+# put an opaque token where the host would be and always talk to the vendor's
+# fixed endpoint, so they are not listed (resolving a token would fail closed
+# and break them).
+_APPRISE_HOST_SCHEMES = frozenset(
+    {
+        "json",
+        "jsons",
+        "xml",
+        "xmls",
+        "form",
+        "forms",
+        "ntfy",
+        "ntfys",
+        "gotify",
+        "gotifys",
+        "hassio",
+        "hassios",
+        "mqtt",
+        "mqtts",
+        "apprise",
+        "apprises",
+        "bark",
+        "barks",
+        "rocket",
+        "rockets",
+        "mmost",
+        "mmosts",
+        "matrix",
+        "matrixs",
+        "ncloud",
+        "nclouds",
+        "nctalk",
+        "nctalks",
+        "signal",
+        "signals",
+        "kodi",
+        "kodis",
+        "xbmc",
+        "xbmcs",
+        "emby",
+        "embys",
+        "synology",
+        "synologys",
+        "enigma2",
+        "enigma2s",
+        "growl",
+        "syslog",
+        "rsyslog",
+    }
+)
+
+
+def _apprise_url_uses_vendor_cloud(scheme: str, parsed) -> bool:
+    """True for host-scheme URLs whose "host" slot is a token, not a hostname.
+
+    - ``ntfy://topic`` (no path): Apprise treats the host slot as the topic and
+      posts to the public ntfy.sh service.
+    - ``matrix://token`` (no credentials, no path): t2bot.io webhook mode.
+    Anything else in those schemes names a real, self-hosted server.
+    """
+    has_path = bool((parsed.path or "").strip("/"))
+    if scheme in ("ntfy", "ntfys"):
+        return not has_path and not parsed.username
+    if scheme in ("matrix", "matrixs"):
+        return not has_path and not parsed.username and not parsed.password
+    return False
+
+
 def webhook_delivery_allowed(url: str) -> bool:
     """Gate apprise delivery at the choke point (SSRF prevention).
 
-    Only http/https webhook targets are SSRF-validated (a rule webhook can point
-    at an internal IP with no other validation); native apprise schemes
-    (discord://, slack://, tgram://, mailto://, …) are not SSRF sinks and pass
-    through. Mirrors the _is_safe_url guard the alerts.py path already applies,
-    so no routing entry can bypass it.
+    http/https webhook targets AND every Apprise scheme that carries an
+    arbitrary hostname (json://, xml://, form://, ntfy://host, gotify://, …)
+    are SSRF-validated: the host is resolved and blocked when it is
+    private/internal, unless NOTIFICATION_WEBHOOK_ALLOWED_PRIVATE_CIDRS exempts
+    it. Token-only apprise schemes (discord://, slack://, tgram://, …) talk to
+    a fixed vendor endpoint and pass through. Fails closed on anything
+    unparseable.
     """
     try:
-        scheme = urlparse(url).scheme.lower()
-    except (ValueError, AttributeError):
+        parsed = urlparse(url)
+        scheme = (parsed.scheme or "").lower()
+    except (ValueError, AttributeError, TypeError):
         return False
     if scheme in ("http", "https"):
         return _is_safe_url(url)
+    if scheme in _APPRISE_HOST_SCHEMES:
+        try:
+            if _apprise_url_uses_vendor_cloud(scheme, parsed):
+                return True
+            hostname = parsed.hostname
+        except ValueError:
+            return False
+        if not hostname:
+            logger.warning(f"Blocked {scheme}:// notification URL with no hostname")
+            return False
+        return _is_safe_host(hostname)
     return True
+
+
+def _is_safe_host(hostname: str) -> bool:
+    """Validate that a hostname / literal IP is not a private/internal target.
+
+    Literal IPs are checked directly; names are resolved and blocked if ANY
+    resolved address is private/internal (fail-closed on resolution errors).
+    The operator allowlist is honoured via _is_blocked_ip().
+    """
+    try:
+        try:
+            ip = ipaddress.ip_address(hostname)
+        except ValueError:
+            # Not a literal IP - resolve the hostname and check every resolved
+            # address so names like "localhost" or "redis" can't bypass the filter.
+            try:
+                addr_info = socket.getaddrinfo(hostname, None)
+            except (socket.gaierror, OSError) as e:
+                # Fail closed: if we can't resolve it, we can't validate it
+                logger.warning(f"Blocked URL with unresolvable hostname {hostname}: {e}")
+                return False
+
+            for _family, _type, _proto, _canonname, sockaddr in addr_info:
+                try:
+                    resolved = ipaddress.ip_address(sockaddr[0])
+                except ValueError:
+                    logger.warning(f"Blocked URL: unparseable resolved address for {hostname}")
+                    return False
+                if _is_blocked_ip(resolved):
+                    logger.warning(f"Blocked URL: hostname {hostname} resolves to private IP {resolved}")
+                    return False
+
+            return True
+
+        # Literal IP address - check against blocked ranges
+        if _is_blocked_ip(ip):
+            logger.warning(f"Blocked URL targeting private IP: {hostname}")
+            return False
+
+        return True
+    except Exception as e:  # broad: SSRF security boundary must fail closed on any unexpected error
+        logger.warning(f"Host validation error: {e}")
+        return False
 
 
 def _is_safe_url(url: str) -> bool:
@@ -119,37 +251,7 @@ def _is_safe_url(url: str) -> bool:
             logger.warning("Blocked URL with no hostname")
             return False
 
-        # Try to parse the hostname as a literal IP address
-        try:
-            ip = ipaddress.ip_address(parsed.hostname)
-        except ValueError:
-            # Not a literal IP - resolve the hostname and check every resolved
-            # address so names like "localhost" or "redis" can't bypass the filter.
-            try:
-                addr_info = socket.getaddrinfo(parsed.hostname, None)
-            except (socket.gaierror, OSError) as e:
-                # Fail closed: if we can't resolve it, we can't validate it
-                logger.warning(f"Blocked URL with unresolvable hostname {parsed.hostname}: {e}")
-                return False
-
-            for _family, _type, _proto, _canonname, sockaddr in addr_info:
-                try:
-                    resolved = ipaddress.ip_address(sockaddr[0])
-                except ValueError:
-                    logger.warning(f"Blocked URL: unparseable resolved address for {parsed.hostname}")
-                    return False
-                if _is_blocked_ip(resolved):
-                    logger.warning(f"Blocked URL: hostname {parsed.hostname} resolves to private IP {resolved}")
-                    return False
-
-            return True
-
-        # Literal IP address - check against blocked ranges
-        if _is_blocked_ip(ip):
-            logger.warning(f"Blocked URL targeting private IP: {parsed.hostname}")
-            return False
-
-        return True
+        return _is_safe_host(parsed.hostname)
 
     except Exception as e:  # broad: SSRF security boundary must fail closed on any unexpected error
         logger.warning(f"URL validation error: {e}")

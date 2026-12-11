@@ -93,6 +93,8 @@ REST_FRAMEWORK = {
         "upload": None,
         "alert_write": None,
     },
+    # One trusted proxy, as in production (see settings.NUM_PROXIES).
+    "NUM_PROXIES": 1,
 }
 
 # Simple JWT

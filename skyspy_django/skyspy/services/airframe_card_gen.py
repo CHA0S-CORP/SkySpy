@@ -19,6 +19,7 @@ confidence "stub" card carrying whatever we already knew plus a generic sketch.
 
 import json
 import logging
+import math
 
 from django.conf import settings
 
@@ -86,7 +87,14 @@ def discover_new_types(limit: int = 8, min_tails: int = 1, lookback_hours: int |
         .order_by("-n")
     )
 
-    have = {_norm_type(c) for c in AirframeTypeCard.objects.values_list("type_code", flat=True)}
+    # A "failed" row is a retry marker (the LLM reply was unusable), not a card:
+    # it must not count as "have", or one bad reply blocks that type forever.
+    have = {
+        _norm_type(c)
+        for c in AirframeTypeCard.objects.exclude(status=AirframeTypeCard.STATUS_FAILED).values_list(
+            "type_code", flat=True
+        )
+    }
     out = []
     for r in rows:
         tc = _norm_type(r["type_code"])
@@ -147,17 +155,39 @@ _SYSTEM_PROMPT = (
 
 
 def _num(v, lo=None, hi=None):
+    if isinstance(v, bool):
+        return None
     try:
         f = float(v)
     except (TypeError, ValueError):
         return None
-    if f == 0:
+    # json.loads accepts NaN/Infinity, and NaN slips through every range check
+    # below (all comparisons are False) — then serializes as invalid JSON.
+    if not math.isfinite(f) or f == 0:
         return None
     if lo is not None and f < lo:
         return None
     if hi is not None and f > hi:
         return None
     return f
+
+
+def _as_bool(v, default: bool = True) -> bool:
+    """Strict boolean parse for an LLM JSON field: models often emit the STRING
+    "false"/"no", which plain bool() reads as True."""
+    if isinstance(v, bool):
+        return v
+    if v is None:
+        return default
+    if isinstance(v, (int, float)):
+        return bool(v) if math.isfinite(v) else default
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("true", "yes", "y", "1"):
+            return True
+        if s in ("false", "no", "n", "0", "unknown", "none", "null", ""):
+            return False
+    return default
 
 
 def _parse_json(content: str) -> dict | None:
@@ -281,7 +311,7 @@ def generate_card(type_code: str, sample=None) -> dict | None:
         category = None
 
     shape = arch.coerce_shape(data.get("shape"), archetype=data.get("archetype"), category=category)
-    known = bool(data.get("known", True))
+    known = _as_bool(data.get("known"), default=True)
     confidence = _num(data.get("confidence"), 0, 1)
 
     name = data.get("name") or hints.get("model") or hints.get("type_name") or type_code

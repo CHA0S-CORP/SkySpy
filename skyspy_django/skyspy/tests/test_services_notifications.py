@@ -588,3 +588,304 @@ class NotificationManagerIntegrationTests:
             # Should have cleared and added the two URLs
             mock_instance.clear.assert_called()
             assert mock_instance.add.call_count >= 2
+
+
+# =============================================================================
+# Audit regression tests (pytest-style)
+# =============================================================================
+
+
+class TestAppriseSchemeSsrfGate:
+    """webhook_delivery_allowed must validate every host-carrying Apprise scheme."""
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "json://10.0.0.5/hook",
+            "jsons://192.168.1.10:8443/hook",
+            "json://169.254.169.254/latest/meta-data",
+            "json://127.0.0.1:6379/",
+            "xml://10.0.0.5/hook",
+            "form://user:pass@10.0.0.5/hook",
+            "ntfy://10.0.0.5/topic",
+            "ntfys://user:pass@192.168.0.2/topic",
+            "gotify://10.0.0.5/token",
+            "hassio://10.0.0.5/accesstoken",
+            "mqtt://10.0.0.5/topic",
+            "json://[::1]/hook",
+        ],
+    )
+    def test_internal_host_blocked_for_host_schemes(self, url):
+        from skyspy.services.notifications import webhook_delivery_allowed
+
+        assert webhook_delivery_allowed(url) is False
+
+    @patch("skyspy.services.notifications.socket.getaddrinfo", side_effect=_private_addrinfo)
+    def test_hostname_resolving_to_private_ip_blocked(self, mock_resolve):
+        from skyspy.services.notifications import webhook_delivery_allowed
+
+        assert webhook_delivery_allowed("json://redis:6379/") is False
+        assert webhook_delivery_allowed("gotify://internal-service/token") is False
+
+    @patch("skyspy.services.notifications.socket.getaddrinfo", side_effect=_public_addrinfo)
+    def test_public_host_allowed_for_host_schemes(self, mock_resolve):
+        from skyspy.services.notifications import webhook_delivery_allowed
+
+        assert webhook_delivery_allowed("jsons://n8n.example.com/webhook/abc") is True
+        assert webhook_delivery_allowed("ntfys://ntfy.example.com/mytopic") is True
+
+    def test_unresolvable_host_fails_closed(self):
+        import socket as socket_module
+
+        from skyspy.services.notifications import webhook_delivery_allowed
+
+        with patch(
+            "skyspy.services.notifications.socket.getaddrinfo", side_effect=socket_module.gaierror("no such host")
+        ):
+            assert webhook_delivery_allowed("json://does-not-exist.invalid/hook") is False
+
+    def test_missing_host_fails_closed(self):
+        from skyspy.services.notifications import webhook_delivery_allowed
+
+        assert webhook_delivery_allowed("json:///hook") is False
+
+    @override_settings(NOTIFICATION_WEBHOOK_ALLOWED_PRIVATE_CIDRS="10.42.0.0/16")
+    def test_allowlist_is_honoured_on_the_apprise_path(self):
+        from skyspy.services.notifications import webhook_delivery_allowed
+
+        assert webhook_delivery_allowed("json://10.42.252.10:5678/webhook/abc") is True
+        assert webhook_delivery_allowed("json://10.43.0.1/webhook/abc") is False
+
+    def test_token_only_schemes_pass_without_dns(self):
+        """discord://, slack://, tgram:// carry tokens, not hosts - never resolved."""
+        from skyspy.services.notifications import webhook_delivery_allowed
+
+        with patch("skyspy.services.notifications.socket.getaddrinfo") as mock_resolve:
+            assert webhook_delivery_allowed("discord://webhook_id/webhook_token") is True
+            assert webhook_delivery_allowed("slack://tokenA/tokenB/tokenC") is True
+            assert webhook_delivery_allowed("tgram://bottoken/chatid") is True
+            # ntfy cloud mode: the "host" slot is the topic on ntfy.sh.
+            assert webhook_delivery_allowed("ntfy://mytopic") is True
+            mock_resolve.assert_not_called()
+
+    def test_cgnat_range_blocked(self):
+        """100.64.0.0/10 (CGNAT / Tailscale) is not is_private in Python - block explicitly."""
+        from skyspy.services.notifications import webhook_delivery_allowed
+
+        assert _is_safe_url("http://100.64.0.1/webhook") is False
+        assert _is_safe_url("http://100.100.100.100/webhook") is False
+        assert webhook_delivery_allowed("json://100.127.255.254/hook") is False
+        # Just outside the /10 stays public.
+        assert _is_safe_url("http://100.128.0.1/webhook") is True
+
+    @override_settings(NOTIFICATION_WEBHOOK_ALLOWED_PRIVATE_CIDRS="100.64.0.0/10")
+    def test_cgnat_range_can_be_allowlisted(self):
+        assert _is_safe_url("http://100.64.0.1/webhook") is True
+
+
+@pytest.mark.django_db
+class TestVerifyChannelSsrfGate:
+    """The channel test-send must go through the same SSRF gate as real sends."""
+
+    def test_verify_blocks_internal_channel_url(self):
+        from skyspy.models.notifications import NotificationChannel
+        from skyspy.tasks.notifications import verify_notification_channel
+
+        channel = NotificationChannel.objects.create(
+            name="Internal", channel_type="webhook", apprise_url="json://10.0.0.5/hook"
+        )
+
+        with patch("skyspy.tasks.notifications.apprise.Apprise") as mock_apprise:
+            result = verify_notification_channel(channel.id)
+
+        assert result["success"] is False
+        mock_apprise.assert_not_called()
+        channel.refresh_from_db()
+        assert channel.verified is False
+        assert "SSRF" in (channel.last_error or "")
+
+    def test_verify_still_sends_for_safe_channel(self):
+        from skyspy.models.notifications import NotificationChannel
+        from skyspy.tasks.notifications import verify_notification_channel
+
+        channel = NotificationChannel.objects.create(
+            name="Discord", channel_type="discord", apprise_url="discord://webhook_id/webhook_token"
+        )
+
+        with patch("skyspy.tasks.notifications.apprise.Apprise") as mock_apprise:
+            mock_apprise.return_value.notify.return_value = True
+            result = verify_notification_channel(channel.id)
+
+        assert result["success"] is True
+        mock_apprise.return_value.add.assert_called_once_with("discord://webhook_id/webhook_token")
+
+
+class TestSafetyPushCarriesEventMessage:
+    """A 7500/7600/7700/TCAS push must say what happened.
+
+    safety.py emits concrete event types (squawk_emergency, tcas_ra, ...) and a
+    context without rule_name; the lookup used to fall through to ALERT-rule
+    templates ("... triggered rule: {rule_name}") or the generic
+    "A notification was triggered." default.
+    """
+
+    @staticmethod
+    def _channel():
+        from skyspy.services.notification_router import RoutedNotification
+
+        return RoutedNotification(
+            channel_id=1,
+            channel_name="ntfy",
+            channel_type="ntfy",
+            apprise_url="ntfy://mytopic",
+            supports_rich=False,
+        )
+
+    @staticmethod
+    def _squawk_event(code="7700", kind="emergency", label="EMERGENCY", severity="critical"):
+        # Shape produced by SafetyMonitor._check_emergency_squawk
+        return {
+            "event_type": f"squawk_{kind}",
+            "severity": severity,
+            "icao": "A1B2C3",
+            "icao_hex": "A1B2C3",
+            "callsign": "UAL123",
+            "squawk": code,
+            "message": f"{label}: UAL123 squawking {code}",
+            "details": {"squawk": code, "altitude": 35000, "lat": 47.5, "lon": -122.3},
+            "aircraft_snapshot": {"hex": "A1B2C3", "flight": "UAL123", "alt_baro": 35000, "squawk": code},
+        }
+
+    @staticmethod
+    def _template(event_type, title, body, priority=None):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            event_type=event_type,
+            priority=priority,
+            title_template=title,
+            body_template=body,
+            discord_embed=None,
+            slack_blocks=None,
+        )
+
+    def _prepare(self, event, get_template_for):
+        from skyspy.services.notification_dispatcher import NotificationDispatcher
+        from skyspy.services.template_engine import template_engine
+
+        context = template_engine.build_context_from_safety_event(event)
+        with patch("skyspy.models.notifications.NotificationTemplate.get_template_for", side_effect=get_template_for):
+            return NotificationDispatcher()._prepare_payload(
+                channel=self._channel(),
+                context=context,
+                event_type=event["event_type"],
+                priority=event["severity"],
+                safety_event=True,
+            )
+
+    @pytest.mark.parametrize(
+        "code,kind,label,severity",
+        [
+            ("7700", "emergency", "EMERGENCY", "critical"),
+            ("7500", "hijack", "HIJACK", "critical"),
+            ("7600", "radio_failure", "RADIO FAILURE", "warning"),
+        ],
+    )
+    def test_default_push_carries_squawk_message(self, code, kind, label, severity):
+        event = self._squawk_event(code, kind, label, severity)
+
+        payload = self._prepare(event, lambda *_a, **_k: None)
+
+        assert event["message"] in payload.body
+        assert code in payload.body
+        assert "A notification was triggered" not in payload.body
+        assert payload.title and payload.title != "SkysPy Alert: Notification"
+
+    def test_tcas_push_carries_message(self):
+        event = {
+            "event_type": "tcas_ra",
+            "severity": "critical",
+            "icao_hex": "A1B2C3",
+            "callsign": "UAL123",
+            "message": "TCAS RA suspected: UAL123 VS reversed from +2500 to -2000 fpm",
+            "details": {"previous_vs": 2500, "current_vs": -2000, "altitude": 20000},
+        }
+
+        payload = self._prepare(event, lambda *_a, **_k: None)
+
+        assert "TCAS RA suspected" in payload.body
+
+    def test_alert_templates_are_never_used_for_safety_events(self):
+        """Mirrors the seeded DB: only alert-oriented default/priority templates match."""
+        alert_default = self._template(
+            None, "Alert: {rule_name}", "{callsign} ({icao}) at {altitude}ft triggered rule: {rule_name}"
+        )
+        event = self._squawk_event()
+
+        payload = self._prepare(event, lambda *_a, **_k: alert_default)
+
+        assert "triggered rule" not in payload.body
+        assert event["message"] in payload.body
+
+    def test_seeded_emergency_template_matches_by_family_and_renders(self):
+        """`squawk_emergency` must find the template keyed `emergency` (as seeded)."""
+        emergency = self._template(
+            "emergency",
+            "EMERGENCY: {callsign}",
+            "EMERGENCY SQUAWK {squawk}\nAircraft: {callsign} ({icao})\nAltitude: {altitude}ft, Position: {lat}, {lon}",
+            priority="critical",
+        )
+        looked_up = []
+
+        def get_template_for(event_type, priority):
+            looked_up.append(event_type)
+            return emergency if event_type == "emergency" else None
+
+        event = self._squawk_event()
+        payload = self._prepare(event, get_template_for)
+
+        assert looked_up[0] == "emergency"
+        assert payload.title == "EMERGENCY: UAL123"
+        assert "EMERGENCY SQUAWK 7700" in payload.body
+        assert "Aircraft: UAL123 (A1B2C3)" in payload.body
+        assert "Altitude: 35000ft, Position: 47.5, -122.3" in payload.body
+        # ...and the event message is still carried even though the template omits it.
+        assert event["message"] in payload.body
+
+    def test_generic_safety_template_used_when_no_family_template(self):
+        safety = self._template("safety", "Safety: {event_type}", "{severity} safety event: {event_message}")
+
+        def get_template_for(event_type, priority):
+            return safety if event_type == "safety" else None
+
+        event = self._squawk_event("7600", "radio_failure", "RADIO FAILURE", "warning")
+        payload = self._prepare(event, get_template_for)
+
+        assert payload.title == "Safety: squawk_radio_failure"
+        assert payload.body == "warning safety event: RADIO FAILURE: UAL123 squawking 7600"
+
+    def test_alert_payloads_are_unchanged(self):
+        """The alert path keeps its template lookup and default text."""
+        from skyspy.services.notification_dispatcher import NotificationDispatcher
+
+        with patch("skyspy.models.notifications.NotificationTemplate.get_template_for", return_value=None):
+            payload = NotificationDispatcher()._prepare_payload(
+                channel=self._channel(),
+                context={"rule_name": "My Rule", "message": "Alert 'My Rule' triggered for UAL123"},
+                event_type="alert",
+                priority="info",
+            )
+
+        assert payload.title == "SkysPy Alert: My Rule"
+        assert payload.body == "Alert 'My Rule' triggered for UAL123"
+
+    def test_safety_context_reads_snapshot_and_details(self):
+        from skyspy.services.template_engine import template_engine
+
+        context = template_engine.build_context_from_safety_event(self._squawk_event())
+
+        assert context["message"] == context["event_message"] == "EMERGENCY: UAL123 squawking 7700"
+        assert context["squawk"] == "7700"
+        assert context["altitude"] == 35000
+        assert context["lat"] == 47.5 and context["lon"] == -122.3
+        assert context["icao"] == "A1B2C3"

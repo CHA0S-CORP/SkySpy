@@ -5,7 +5,6 @@ Provides endpoints to query and manage Celery task results stored
 via django-celery-results.
 """
 
-import contextlib
 import logging
 
 from celery import current_app
@@ -20,7 +19,7 @@ from rest_framework.response import Response
 
 from skyspy.api.params import parse_int
 from skyspy.auth.authentication import APIKeyAuthentication, OptionalJWTAuthentication
-from skyspy.auth.permissions import FeatureBasedPermission
+from skyspy.auth.permissions import HasSystemManagePermission, RequireAuthenticated
 from skyspy.serializers.tasks import (
     TaskResultSerializer,
     TaskResultSummarySerializer,
@@ -40,13 +39,23 @@ class TaskResultViewSet(viewsets.ReadOnlyModelViewSet):
 
     queryset = TaskResult.objects.all()
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
-    permission_classes = [FeatureBasedPermission]
+    # Task history/args/tracebacks are infrastructure detail: reads require an
+    # authenticated caller even in AUTH_MODE=public (relaxed only in DEV_MODE).
+    # Mutations (revoke/terminate a worker task, purge results) are admin-only.
+    permission_classes = [RequireAuthenticated]
+    required_api_key_scope = "system.view_status"
+    _MANAGE_ACTIONS = {"revoke", "purge"}
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
     filterset_fields = ["status", "task_name", "worker"]
     search_fields = ["task_id", "task_name"]
     ordering_fields = ["date_created", "date_done", "status"]
     ordering = ["-date_created"]
     lookup_field = "task_id"
+
+    def get_permissions(self):
+        if getattr(self, "action", None) in self._MANAGE_ACTIONS:
+            return [HasSystemManagePermission()]
+        return super().get_permissions()
 
     def get_serializer_class(self):
         if self.action == "list":
@@ -73,10 +82,9 @@ class TaskResultViewSet(viewsets.ReadOnlyModelViewSet):
         queryset = self.filter_queryset(self.get_queryset())
 
         # Apply limit from query params
-        limit = request.query_params.get("limit")
-        if limit:
-            with contextlib.suppress(ValueError, TypeError):
-                queryset = queryset[: int(limit)]
+        # Always bounded: this table grows with every beat tick.
+        limit = parse_int(request.query_params, "limit", 500, min_value=1, max_value=5000)
+        queryset = queryset[:limit]
 
         serializer = self.get_serializer(queryset, many=True)
         return Response(
@@ -151,7 +159,7 @@ class TaskResultViewSet(viewsets.ReadOnlyModelViewSet):
         Note: This sends a revoke signal to workers. Tasks already running
         may not be immediately stopped unless they check for revocation.
         """
-        terminate = request.data.get("terminate", False)
+        terminate = request.data.get("terminate", False) is True
 
         try:
             result = AsyncResult(task_id)

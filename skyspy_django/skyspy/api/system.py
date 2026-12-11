@@ -358,6 +358,7 @@ class SystemInfoView(APIView):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [RequireAuthenticated]
+    required_api_key_scope = "system.view_status"
 
     @extend_schema(
         summary="API information",
@@ -470,6 +471,8 @@ class MetricsView(APIView):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [RequireAuthenticated]
+    # A scoped scraper key must carry this scope.
+    required_api_key_scope = "system.view_metrics"
 
     def get(self, request):
         """Return Prometheus metrics including libacars metrics."""
@@ -539,6 +542,7 @@ class OpenSkyLookupView(APIView):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [RequireAuthenticated]
+    required_api_key_scope = "aircraft.view_details"
     throttle_classes = [ExternalLookupRateThrottle]
 
     @extend_schema(
@@ -591,6 +595,7 @@ class AircraftLookupView(APIView):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [RequireAuthenticated]
+    required_api_key_scope = "aircraft.view_details"
     throttle_classes = [ExternalLookupRateThrottle]
 
     @extend_schema(

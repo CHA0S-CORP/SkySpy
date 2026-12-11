@@ -226,8 +226,11 @@ class TestAlertRuleCreateView:
 
     def test_create_default_values(self, api_client):
         """Test that default values are applied."""
+        # A rule needs something to evaluate; everything else is defaulted.
         data = {
             "name": "Minimal Rule",
+            "type": "military",
+            "value": "true",
         }
 
         response = api_client.post("/api/v1/alerts/rules/", data, format="json")

@@ -154,9 +154,7 @@ class AcarsService:
         Uses timestamp (rounded to second), icao_hex, label, the frame sequence
         identifiers (block_id/msg_num/ack), and first 50 chars of text.
         """
-        ts = msg.get("timestamp", 0)
-        if isinstance(ts, float):
-            ts = int(ts)  # Truncate to second for consistent deduplication
+        ts = self._dedup_timestamp(msg.get("timestamp", 0))
         icao = msg.get("icao_hex", "") or ""
         label = msg.get("label", "") or ""
         text = (msg.get("text", "") or "")[:50]
@@ -169,6 +167,35 @@ class AcarsService:
 
         key = f"{ts}:{icao}:{label}:{block_id}:{msg_num}:{ack}:{text}"
         return hashlib.sha256(key.encode()).hexdigest()[:32]  # Truncate to 32 chars for efficiency
+
+    @staticmethod
+    def _dedup_timestamp(ts):
+        """Normalize a message timestamp to whole epoch seconds for the dedup key.
+
+        The same frame can arrive with its time as a float, an int, a numeric
+        string or an ISO-8601 string (airframes.io) with or without fractional
+        seconds; hashing the raw value let those spellings of one second dedupe
+        as different messages. Unparseable values are kept as-is.
+        """
+        if isinstance(ts, bool):
+            return ts
+        if isinstance(ts, (int, float)):
+            return int(ts) if math.isfinite(ts) else 0
+        if isinstance(ts, str):
+            text = ts.strip()
+            try:
+                value = float(text)
+                return int(value) if math.isfinite(value) else text
+            except ValueError:
+                pass
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return text
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            return int(parsed.timestamp())
+        return ts
 
     def _is_duplicate(self, msg: dict, source: str) -> bool:
         """Check if message is a duplicate."""
@@ -451,7 +478,16 @@ class AcarsService:
                 # Update statistics
                 with self._stats_lock:
                     self._stats[source]["total"] += 1
-                    self._hourly_counts[source].append(datetime.now(UTC))
+                    now_ts = datetime.now(UTC)
+                    counts = self._hourly_counts[source]
+                    counts.append(now_ts)
+                    # Prune here too: the list was only trimmed inside get_stats(),
+                    # so a listener nobody polled grew it without bound. Entries
+                    # are appended in time order, so trimming the head is enough;
+                    # amortize by only trimming once the oldest entry has expired.
+                    if counts[0] < now_ts - timedelta(hours=1):
+                        hour_ago = now_ts - timedelta(hours=1)
+                        self._hourly_counts[source] = [t for t in counts if t > hour_ago]
                     total = self._stats[source]["total"]
 
                 # Add to recent buffer

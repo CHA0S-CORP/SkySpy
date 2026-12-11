@@ -10,6 +10,7 @@ Handles background processing of ACARS messages with libacars:
 import logging
 
 from celery import shared_task
+from django.db import DatabaseError
 
 from skyspy.models import AcarsMessage
 from skyspy.services.acars_decoder import decode_message_text, infer_acars_direction
@@ -75,6 +76,14 @@ def decode_acars_message(self, message_id: int):
         # Retry on transient errors
         if self.request.retries < self.max_retries:
             raise self.retry(exc=e)
+        # Retries exhausted: this message deterministically fails to decode.
+        # Mark it attempted (same {} sentinel as "undecodable"), otherwise it
+        # stays decoded=NULL and the periodic queue re-selects it every 30s
+        # forever, starving newer messages out of the 50-row batch.
+        try:
+            AcarsMessage.objects.filter(id=message_id, decoded__isnull=True).update(decoded={})
+        except DatabaseError as mark_err:
+            logger.warning(f"Could not mark ACARS message {message_id} as attempted: {mark_err}")
 
 
 @shared_task(ignore_result=True)
@@ -121,11 +130,20 @@ def process_acars_decode_queue():
     # Oldest-first (FIFO): under sustained load a newest-first order re-selects
     # the same recent 50 each cycle and starves older undecoded messages forever.
     # Matches the transcription queue and the intent of the {} sentinel above.
-    messages = AcarsMessage.objects.filter(
-        decoded__isnull=True,
-        text__isnull=False,
-        label__in=decodable_labels,
-    ).order_by("timestamp")[:50]
+    # Empty-string text must be excluded too: the listener stores text="" (not
+    # NULL) for text-less frames — and "_d" frames are almost always empty.
+    # decode_acars_message returns early for those without marking them, so
+    # without this the 50 oldest empty frames were re-queued every cycle forever
+    # and the catch-up queue never reached a real missed message.
+    messages = (
+        AcarsMessage.objects.filter(
+            decoded__isnull=True,
+            text__isnull=False,
+            label__in=decodable_labels,
+        )
+        .exclude(text="")
+        .order_by("timestamp")[:50]
+    )
 
     queued = 0
     for message in messages:

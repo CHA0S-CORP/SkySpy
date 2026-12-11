@@ -139,10 +139,16 @@ class LRUCooldownCache:
             return
 
         self._last_cleanup = now
-        cutoff = timezone.now() - timedelta(minutes=30)  # Keep for 30 min max
+        current = timezone.now()
 
-        # Remove expired entries (iterate over copy of keys)
-        keys_to_remove = [k for k, v in self._cache.items() if v.last_trigger < cutoff]
+        # Remove entries whose OWN cooldown window has elapsed. (A fixed 30-minute
+        # cutoff silently dropped longer cooldowns - up to 24h is configurable -
+        # so those rules re-fired every 30 minutes in fallback mode.)
+        keys_to_remove = [
+            k
+            for k, v in self._cache.items()
+            if v.last_trigger + timedelta(seconds=max(0, v.cooldown_seconds)) < current
+        ]
         for key in keys_to_remove:
             del self._cache[key]
 
@@ -158,25 +164,36 @@ class DistributedCooldownManager:
     # Prefixed with "skyspy:" to namespace keys in the shared Redis instance
     KEY_PREFIX = "skyspy:alert:cooldown"
 
+    # How long to wait before re-trying a failed Redis bootstrap.
+    REDIS_RETRY_SEC = 60.0
+
     def __init__(self):
         self._redis = None
+        self._redis_retry_at = 0.0  # When to re-try a failed Redis bootstrap
         self._lua_script = None  # Cached Lua script
         self._fallback_cooldowns = LRUCooldownCache()  # Thread-safe LRU fallback
 
     @property
     def redis(self):
         """Lazy-load Redis connection."""
-        if self._redis is None:
+        # A failed bootstrap (self._redis is False) is retried after
+        # REDIS_RETRY_SEC: one failed ping at worker boot must not leave this
+        # process on per-process (non-distributed) cooldowns forever.
+        if self._redis is None or (self._redis is False and time.time() >= self._redis_retry_at):
             try:
                 import redis
 
                 redis_url = getattr(settings, "REDIS_URL", "redis://redis:6379/0")
-                self._redis = redis.from_url(redis_url, decode_responses=True)
+                client = redis.from_url(redis_url, decode_responses=True)
                 # Test connection
-                self._redis.ping()
+                client.ping()
+                self._redis = client
+                self._lua_script = None  # re-register against the new client
             except Exception as e:  # broad: connection bootstrap must always fall back to in-memory cache
-                logger.warning(f"Redis not available for cooldowns, using in-memory fallback: {e}")
+                if self._redis is None:
+                    logger.warning(f"Redis not available for cooldowns, using in-memory fallback: {e}")
                 self._redis = False  # Mark as unavailable
+                self._redis_retry_at = time.time() + self.REDIS_RETRY_SEC
         return self._redis if self._redis else None
 
     def _get_key(self, rule_id: int, icao_hex: str) -> str:
@@ -214,7 +231,11 @@ class DistributedCooldownManager:
                 # Use Lua script for atomic check-and-set operation
                 # This eliminates the TOCTOU race condition
                 script = self._get_lua_script()
-                result = script(keys=[key], args=[str(now_ts), cooldown_seconds])
+                # SETEX rejects a TTL of 0 ("invalid expire time"), which used to
+                # push a zero-cooldown rule onto the fallback path where it fired
+                # every cycle. Clamp to the 1s minimum Redis accepts.
+                ttl_seconds = max(1, int(cooldown_seconds))
+                result = script(keys=[key], args=[str(now_ts), ttl_seconds])
 
                 # Guard against short replies (Lua nil truncates returned tables)
                 can_trigger = bool(result[0]) if result else False

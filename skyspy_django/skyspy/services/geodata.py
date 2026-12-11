@@ -525,7 +525,24 @@ def refresh_geojson() -> int:
 
             if data_type == "countries":
                 name = properties.get("NAME", properties.get("ADMIN", "Unknown"))
-                code = properties.get("ISO_A2") or properties.get("ISO_A3")
+                # Natural Earth uses "-99" as its "no code" placeholder (France,
+                # Norway, Kosovo, N. Cyprus, Somaliland...). It is truthy, so every
+                # such country shared unique_key "-99" and all but the first were
+                # dropped as duplicates. Skip placeholders and fall through.
+                code = next(
+                    (
+                        value
+                        for value in (
+                            properties.get("ISO_A2"),
+                            properties.get("ISO_A2_EH"),
+                            properties.get("ISO_A3"),
+                            properties.get("ISO_A3_EH"),
+                            properties.get("ADM0_A3"),
+                        )
+                        if value and str(value).strip() not in ("-99", "-1")
+                    ),
+                    None,
+                )
                 unique_key = code if code else name
             elif data_type == "states":
                 name = properties.get("name", properties.get("NAME", "Unknown"))
@@ -612,8 +629,21 @@ def _faa_envelope(lat: float, lon: float, radius_nm: float) -> str:
 
 def fetch_faa_layer(url: str, envelope: str, out_fields: str, page: int, max_features: int) -> list[dict]:
     """Paginated GeoJSON fetch of one FAA FeatureServer layer within an envelope."""
+    return _fetch_faa_layer_checked(url, envelope, out_fields, page, max_features)[0]
+
+
+def _fetch_faa_layer_checked(
+    url: str, envelope: str, out_fields: str, page: int, max_features: int
+) -> tuple[list[dict], bool]:
+    """Like :func:`fetch_faa_layer` but also reports whether the fetch completed.
+
+    Returns ``(features, complete)``. ``complete`` is False when a page request
+    failed part-way: the features are then only a prefix of the layer, and the
+    caller must not replace a full cached layer with them.
+    """
     features: list[dict] = []
     offset = 0
+    complete = True
     while len(features) < max_features:
         params = {
             "where": "1=1",
@@ -631,6 +661,7 @@ def fetch_faa_layer(url: str, envelope: str, out_fields: str, page: int, max_fea
             data = _http_get_faa(url, params).json()
         except Exception as e:  # broad: FAA fetch degrades to whatever pages we have (tested)
             logger.warning(f"FAA layer fetch failed at offset {offset}: {e}")
+            complete = False
             break
         batch = data.get("features") if isinstance(data, dict) else None
         if not batch:
@@ -648,7 +679,7 @@ def fetch_faa_layer(url: str, envelope: str, out_fields: str, page: int, max_fea
         if not truncated and got < page:
             break
         offset += got
-    return features[:max_features]
+    return features[:max_features], complete
 
 
 def refresh_faa_enroute() -> int:
@@ -677,9 +708,12 @@ def refresh_faa_enroute() -> int:
 
         seen: set = set()
         rows: list[CachedGeoJSON] = []
+        layer_complete = True
         for lat, lon, region_radius in regions:
             envelope = _faa_envelope(lat, lon, region_radius)
-            for feature in fetch_faa_layer(url, envelope, out_fields, page, max_features):
+            region_features, region_complete = _fetch_faa_layer_checked(url, envelope, out_fields, page, max_features)
+            layer_complete = layer_complete and region_complete
+            for feature in region_features:
                 geometry = feature.get("geometry")
                 if not geometry:
                     continue
@@ -708,6 +742,13 @@ def refresh_faa_enroute() -> int:
                         properties=props,
                     )
                 )
+
+        # A fetch that died part-way yields only a prefix of the layer. Swapping it
+        # in would shrink a complete cache (e.g. 6000 fixes -> the first 1000) until
+        # the next daily refresh, so keep what we have unless the cache is empty.
+        if rows and not layer_complete and CachedGeoJSON.objects.filter(data_type=data_type).exists():
+            logger.warning(f"FAA {data_type} fetch incomplete ({len(rows)} features); keeping existing cache")
+            continue
 
         if rows:
             with transaction.atomic():
@@ -891,8 +932,12 @@ def should_refresh() -> bool:
     """Check if geodata should be refreshed."""
     stats = get_cache_stats()
 
-    # Refresh if no data
-    if stats["airports"]["count"] == 0 or stats["navaids"]["count"] == 0:
+    # Refresh if no data. Only airports gate this: navaids come from OpenAIP,
+    # which legitimately yields zero rows without an API key or outside its
+    # coverage. Treating "no navaids" as "no data" made check_and_refresh_geodata
+    # fire a full refresh (every external fetch) on every run, forever. Navaids
+    # are still refreshed on the normal interval below.
+    if stats["airports"]["count"] == 0:
         return True
 
     # Check last refresh time

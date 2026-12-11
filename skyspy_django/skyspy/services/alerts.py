@@ -25,7 +25,7 @@ from skyspy.services.alert_cooldowns import cooldown_manager
 from skyspy.services.alert_metrics import EvaluationTimer, alert_metrics
 from skyspy.services.alert_rule_cache import CompiledRule, rule_cache
 from skyspy.services.notifications import _is_safe_url
-from skyspy.socketio.utils import sync_emit
+from skyspy.socketio.utils import broadcast_alert_triggered
 
 logger = logging.getLogger(__name__)
 
@@ -149,9 +149,11 @@ class AlertService:
         The live hot stream is minimal — operator / manufacturer / model / owner
         live in the AircraftInfo DB table, not in the position stream. Alerts
         fire off the stream dict, so notifications would otherwise show blanks.
-        This does a single cache-first lookup (memory → DB → in-memory DBs;
-        external APIs only if the rate limit allows) and overlays any missing
-        identity fields WITHOUT clobbering values the stream already carries.
+        This does a single LOCAL lookup (memory → DB → in-memory DBs) and
+        overlays any missing identity fields WITHOUT clobbering values the stream
+        already carries. It never calls external APIs: alert evaluation runs on
+        the stream worker, and a blocking HTTP lookup per triggering aircraft
+        stalled it (seconds per aircraft when a source was slow or down).
         """
         icao = (ac.get("hex") or "").upper().lstrip("~")
         if len(icao) != 6:
@@ -160,7 +162,7 @@ class AlertService:
         try:
             from skyspy.services import aircraft_info as aircraft_info_service
 
-            info = aircraft_info_service.get_aircraft_info(icao, include_photo=False)
+            info = aircraft_info_service.get_aircraft_info(icao, include_photo=False, allow_external=False)
         except (DatabaseError, ConnectionError, OSError, ValueError, KeyError, TypeError) as e:
             logger.debug(f"Aircraft-info enrichment failed for {icao}: {type(e).__name__}: {e}")
             info = None
@@ -391,13 +393,16 @@ class AlertService:
 
         Evaluates both simple conditions and complex AND/OR conditions.
         """
+        # A rule with no usable condition (no complete simple condition AND no
+        # complex conditions) must never match: without this guard both checks
+        # below are skipped and the rule fires for every aircraft in range.
+        has_simple = bool(rule.rule_type) and rule.value is not None and str(rule.value).strip() != ""
+        if not has_simple and not rule.conditions:
+            return False
+
         # Check simple conditions
-        if (
-            rule.rule_type
-            and rule.value
-            and not self._evaluate_simple_condition(
-                aircraft, rule.rule_type, rule.operator, rule.value, compiled_regex=rule.compiled_regex
-            )
+        if has_simple and not self._evaluate_simple_condition(
+            aircraft, rule.rule_type, rule.operator, rule.value, compiled_regex=rule.compiled_regex
         ):
             return False
 
@@ -479,6 +484,16 @@ class AlertService:
             # operations below raise AttributeError and kill the alert cycle.
             if rule_value is None:
                 return False
+            # Complex-condition values come from JSON and may be numbers; the
+            # string operators below need a str. A blank value never matches
+            # (contains ""/startswith "" would otherwise match every aircraft).
+            if not isinstance(rule_value, str):
+                rule_value = str(rule_value)
+            if rule_value.strip() == "":
+                return False
+            # "ne" is accepted by the API as an alias of "neq".
+            if operator == "ne":
+                operator = "neq"
 
             # Special handling for emergency type
             if rule_type == "emergency":
@@ -497,10 +512,13 @@ class AlertService:
             if rule_type == "turbulence_level":
                 rule_value = self.TURBULENCE_LEVEL_RANK.get(str(rule_value).lower(), rule_value)
 
-            if operator == "eq":
-                return str(ac_value).upper() == str(rule_value).upper()
-            elif operator == "neq":
-                return str(ac_value).upper() != str(rule_value).upper()
+            if operator in ("eq", "neq"):
+                equal = self._values_equal(ac_value, rule_value)
+                return equal if operator == "eq" else not equal
+            elif operator == "in":
+                # Comma-separated list, e.g. class in "ga,fire" / squawk in "7500,7600,7700".
+                options = [opt.strip() for opt in str(rule_value).split(",") if opt.strip()]
+                return any(self._values_equal(ac_value, opt) for opt in options)
             elif operator == "lt":
                 return float(ac_value) < float(rule_value)
             elif operator in ("le", "lte"):
@@ -533,6 +551,23 @@ class AlertService:
                 return False
         except (ValueError, TypeError):
             return False
+
+    @staticmethod
+    def _values_equal(ac_value, rule_value) -> bool:
+        """Equality for eq/neq/in.
+
+        A NUMERIC aircraft value (altitude, distance, speed, ...) compares
+        numerically so "distance eq 5" matches 5.0 and "altitude eq 35000"
+        matches 35000.0. String fields (hex, squawk, callsign) always compare
+        as case-insensitive strings - parsing those as numbers would make
+        distinct hex codes like "0E1234"/"0E5678" (both float 0.0) equal.
+        """
+        if isinstance(ac_value, (int, float)) and not isinstance(ac_value, bool):
+            try:
+                return float(ac_value) == float(rule_value)
+            except (ValueError, TypeError):
+                pass
+        return str(ac_value).upper() == str(rule_value).upper()
 
     def _evaluate_complex_conditions(self, aircraft: dict, conditions: dict) -> bool:
         """
@@ -657,11 +692,29 @@ class AlertService:
         alert_metrics.record_trigger(rule.id, rule.name, rule.priority, duration_ms)
 
         # Broadcast alert via WebSocket after transaction commits.
-        # Subscribers join "topic_alerts" (see socketio/namespaces/main.py on_subscribe);
-        # there is no per-user room convention, so a single topic emit reaches everyone.
+        # Delivery is scoped like REST alert history: a public / owner-less rule
+        # reaches every alerts subscriber; otherwise only the owner, the rule's
+        # subscribers and admins (per-user rooms, see broadcast_alert_triggered).
+        owner_id = getattr(rule, "owner_id", None)
+        visibility = getattr(rule, "visibility", None)
+        subscriber_ids: list[int] = []
+        if owner_id is not None and visibility != "public":
+            try:
+                from skyspy.models import AlertSubscription
+
+                subscriber_ids = list(
+                    AlertSubscription.objects.filter(rule_id=rule.id, user__isnull=False).values_list(
+                        "user_id", flat=True
+                    )
+                )
+            except DatabaseError as e:
+                logger.warning(f"Alert subscriber lookup failed for rule {rule.id}: {e}")
+
         def emit_alert():
             try:
-                sync_emit("alert:triggered", alert_data, room="topic_alerts")
+                broadcast_alert_triggered(
+                    alert_data, owner_id=owner_id, visibility=visibility, subscriber_user_ids=subscriber_ids
+                )
             except (ConnectionError, OSError, RuntimeError) as e:
                 logger.warning(f"Failed to broadcast alert: {type(e).__name__}: {e}")
 
@@ -727,7 +780,14 @@ class AlertService:
 
             # 2. Rule-specific notification channels.
             if rule and hasattr(rule, "notification_channels"):
-                for channel in rule.notification_channels.filter(enabled=True):
+                channels = list(rule.notification_channels.filter(enabled=True))
+                muted_channel_ids = self._owner_muted_channel_ids(
+                    rule, [c.id for c in channels], alert_data.get("priority", "info")
+                )
+                for channel in channels:
+                    if channel.id in muted_channel_ids:
+                        logger.debug(f"Channel {channel.id} skipped by owner notification preference")
+                        continue
                     if channel.apprise_url and channel.apprise_url not in seen_urls:
                         url_channel_pairs.append((channel.apprise_url, channel.id))
                         seen_urls.add(channel.apprise_url)
@@ -803,6 +863,29 @@ class AlertService:
 
         except (DatabaseError, ConnectionError, OSError, ValueError, TypeError) as e:
             logger.error(f"Failed to send notification: {type(e).__name__}: {e}")
+
+    @staticmethod
+    def _owner_muted_channel_ids(rule, channel_ids: list, priority: str) -> set:
+        """Rule channels the rule OWNER has opted out of for this alert.
+
+        Honors UserNotificationPreference (min_priority, event_types, quiet
+        hours with critical_overrides_quiet) for the owner's own preference rows
+        on the rule's channels. A channel with no preference row is unaffected,
+        so rules without preferences deliver exactly as before. Fails open: a
+        lookup error must never silence an alert.
+        """
+        owner_id = getattr(rule, "owner_id", None)
+        # isinstance guard: only a real persisted owner id is worth a query.
+        if not isinstance(owner_id, int) or isinstance(owner_id, bool) or not channel_ids:
+            return set()
+        try:
+            from skyspy.models.notifications import UserNotificationPreference
+
+            prefs = UserNotificationPreference.objects.filter(user_id=owner_id, channel_id__in=channel_ids)
+            return {pref.channel_id for pref in prefs if not pref.should_receive(priority, "alert")}
+        except (DatabaseError, ValueError, TypeError, AttributeError) as e:
+            logger.warning(f"Notification preference lookup failed, delivering anyway: {type(e).__name__}: {e}")
+            return set()
 
     def _render_alert_message(self, alert_data: dict) -> tuple[str, str]:
         """Render notification (title, body) for an alert.

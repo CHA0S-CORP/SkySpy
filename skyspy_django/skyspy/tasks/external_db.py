@@ -95,7 +95,11 @@ def _aircraft_info_defaults(icao: str, data: dict) -> dict:
         "type_code": data.get("type_code"),
         "manufacturer": data.get("manufacturer"),
         "model": data.get("model"),
-        "operator": data.get("operator"),
+        # operator falls back to the registered owner, matching the other two
+        # writers (external_db.sync_databases_to_postgres and aircraft_info.
+        # _normalize_external_data) — otherwise the column flipped between the
+        # owner name and NULL depending on which path wrote the row last.
+        "operator": data.get("operator") or data.get("owner"),
         "operator_icao": data.get("operator_icao"),
         "owner": data.get("owner"),
         "year_built": data.get("year_built"),
@@ -116,6 +120,21 @@ def _aircraft_info_defaults(icao: str, data: dict) -> dict:
         "ownership_flags": flags,
         "fetch_failed": False,
     }
+
+
+# Identity fields a re-resolve must not blank when the sources have nothing new
+# (mirrors external_db._SYNC_KEEP_IF_NULL_FIELDS for the bulk sync).
+_KEEP_IF_NULL_FIELDS = ("manufacturer", "model", "type_code", "operator")
+
+
+def _keep_existing_identity(defaults: dict, existing) -> dict:
+    """Carry an existing row's non-null identity fields over a None in ``defaults``."""
+    if existing is None:
+        return defaults
+    for field in _KEEP_IF_NULL_FIELDS:
+        if defaults.get(field) in (None, "") and getattr(existing, field, None) not in (None, ""):
+            defaults[field] = getattr(existing, field)
+    return defaults
 
 
 @shared_task(bind=True, max_retries=3)
@@ -254,6 +273,8 @@ def fetch_aircraft_info_batch(self, icao_list: list):
     to_lookup = [icao for icao in icao_list if icao.upper() not in existing]
 
     processed = 0
+    skipped_unloaded = 0
+    dbs_loaded = external_db.is_any_loaded()
     photo_icaos: list[str] = []
     for icao in to_lookup:
         try:
@@ -271,6 +292,13 @@ def fetch_aircraft_info_batch(self, icao_list: list):
                 # instead of one fetch_aircraft_photos.delay() per hex (which
                 # turned this 1 batch task into up to 51 tasks).
                 photo_icaos.append(icao)
+            elif not dbs_loaded:
+                # The in-memory databases are not loaded in this process yet
+                # (worker just restarted, or the files were never downloaded), so
+                # an empty lookup says nothing about the airframe. Stamping it
+                # fetch_failed here hid it from enrichment until the 24h retry
+                # sweep — leave it untouched so a later pass can resolve it.
+                skipped_unloaded += 1
             else:
                 # Mark as failed
                 AircraftInfo.objects.update_or_create(
@@ -280,9 +308,11 @@ def fetch_aircraft_info_batch(self, icao_list: list):
                         "source": "failed",
                     },
                 )
-
         except (DatabaseError, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, OSError) as e:
             logger.debug(f"Batch lookup failed for {icao}: {e}")
+
+    if skipped_unloaded:
+        logger.info(f"Skipped {skipped_unloaded} aircraft lookups: external databases not loaded yet")
 
     # One batched photo dispatch (rate-limited inside batch_fetch_aircraft_photos)
     # instead of a per-hex .delay() fan-out.
@@ -293,7 +323,7 @@ def fetch_aircraft_info_batch(self, icao_list: list):
 
 
 @shared_task
-def fetch_aircraft_info(icao_hex: str):
+def fetch_aircraft_info(icao_hex: str, force: bool = False):
     """
     Fetch aircraft info from external databases.
 
@@ -303,6 +333,10 @@ def fetch_aircraft_info(icao_hex: str):
     3. adsb.lol API
 
     Also triggers photo fetch if PHOTO_AUTO_DOWNLOAD is enabled.
+
+    ``force=True`` (used by refresh_stale_aircraft_info) re-resolves a row even
+    when it is already fully enriched. A forced refresh never downgrades a good
+    row: if nothing resolves, the row is only touched (updated_at) and kept.
     """
     icao = icao_hex.upper().strip()
     logger.debug(f"Fetching aircraft info for {icao}")
@@ -316,6 +350,7 @@ def fetch_aircraft_info(icao_hex: str):
         # ownership/LE analysis has run (owner_type set, or no owner to analyze).
         # A partial row (e.g. saved by the bulk/map path without analysis) falls
         # through and gets re-resolved so the LE badge fills in.
+        existing = None
         try:
             existing = AircraftInfo.objects.get(icao_hex=icao)
             fully_enriched = (
@@ -324,7 +359,7 @@ def fetch_aircraft_info(icao_hex: str):
                 and existing.model
                 and (existing.owner_type or not existing.owner)
             )
-            if fully_enriched:
+            if fully_enriched and not force:
                 if not existing.photo_url:
                     _trigger_photo_fetch_if_enabled(icao)
                 return
@@ -354,7 +389,7 @@ def fetch_aircraft_info(icao_hex: str):
 
             AircraftInfo.objects.update_or_create(
                 icao_hex=icao,
-                defaults=_aircraft_info_defaults(icao, data),
+                defaults=_keep_existing_identity(_aircraft_info_defaults(icao, data), existing),
             )
             logger.debug(f"Got info for {icao} from in-memory databases: {data.get('sources', [])}")
             _trigger_photo_fetch_if_enabled(icao)
@@ -367,10 +402,20 @@ def fetch_aircraft_info(icao_hex: str):
         if ext:
             AircraftInfo.objects.update_or_create(
                 icao_hex=icao,
-                defaults=_aircraft_info_defaults(icao, ext),
+                defaults=_keep_existing_identity(_aircraft_info_defaults(icao, ext), existing),
             )
             logger.debug(f"Got info for {icao} from external APIs: {ext.get('sources', [])}")
             _trigger_photo_fetch_if_enabled(icao)
+            return
+
+        # A forced refresh of a row that is already good must not be downgraded
+        # to "failed" just because the sources are unreachable right now (or the
+        # in-memory databases are not loaded in this process). Touch it so the
+        # stale sweep moves on to other rows, and keep the data.
+        if existing is not None and not existing.fetch_failed:
+            from django.utils import timezone
+
+            AircraftInfo.objects.filter(pk=existing.pk).update(updated_at=timezone.now())
             return
 
         # Mark as failed if all sources failed
@@ -902,14 +947,20 @@ def refresh_stale_aircraft_info(max_age_days: int = 7, batch_size: int = 100):
         retry_cutoff = timezone.now() - timedelta(hours=24)
 
         # Get stale records (successful lookups older than max_age_days)
-        stale_records = AircraftInfo.objects.filter(updated_at__lt=cutoff, fetch_failed=False).values_list(
-            "icao_hex", flat=True
-        )[:batch_size]
+        # Oldest first, and materialized: an unordered slice re-selected the same
+        # arbitrary rows every day.
+        stale_records = list(
+            AircraftInfo.objects.filter(updated_at__lt=cutoff, fetch_failed=False)
+            .order_by("updated_at")
+            .values_list("icao_hex", flat=True)[:batch_size]
+        )
 
         # Get failed records ready for retry (failed more than 24 hours ago)
-        retry_records = AircraftInfo.objects.filter(updated_at__lt=retry_cutoff, fetch_failed=True).values_list(
-            "icao_hex", flat=True
-        )[:batch_size]
+        retry_records = list(
+            AircraftInfo.objects.filter(updated_at__lt=retry_cutoff, fetch_failed=True)
+            .order_by("updated_at")
+            .values_list("icao_hex", flat=True)[:batch_size]
+        )
 
         refreshed = 0
         retried = 0
@@ -917,7 +968,10 @@ def refresh_stale_aircraft_info(max_age_days: int = 7, batch_size: int = 100):
         # Queue refresh for stale records
         for icao in stale_records:
             try:
-                fetch_aircraft_info.delay(icao)
+                # force=True: fetch_aircraft_info returns early for a fully
+                # enriched row WITHOUT touching updated_at, so without it this
+                # task queued the same rows forever and refreshed nothing.
+                fetch_aircraft_info.delay(icao, force=True)
                 refreshed += 1
             except (ConnectionError, OSError, RuntimeError, KombuOperationalError) as e:
                 logger.warning(f"Failed to queue refresh for {icao}: {e}")

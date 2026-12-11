@@ -91,7 +91,12 @@ class AirframeViewSet(viewsets.ViewSet):
     # rather than reading cache — rate-limited so they can't be looped to burn
     # external quota. Normal retrieve/photos reads stay on the global throttle and
     # are already guarded by the per-ICAO refetch cooldown below.
-    _EXTERNAL_FETCH_ACTIONS = {"refresh", "fetch_photos", "upgrade_photo", "generate_type_card"}
+    _EXTERNAL_FETCH_ACTIONS = {"refresh", "fetch_photos", "upgrade_photo", "generate_type_card", "lookup"}
+    # Deliberately anonymous in AUTH_MODE=public: the public dashboard triggers
+    # an on-demand photo fetch when a detail panel opens (throttled above,
+    # additive only). `refresh` DELETES the cached record first, so it is not
+    # listed — it needs an authenticated caller.
+    anonymous_write_actions = {"fetch_photos", "upgrade_photo"}
     # LLM-backed text generation (cost money) — require AI access, not just the
     # aircraft feature. flight_history summarizes via the LLM; generate_type_card
     # writes a type card via the LLM.
@@ -342,7 +347,9 @@ class AirframeViewSet(viewsets.ViewSet):
         hours = None
         if raw and raw not in ("all", "0"):
             try:
-                hours = max(0.0, float(raw))
+                hours = float(raw)
+                # nan/inf parse but overflow timedelta below; cap at 20 years.
+                hours = max(0.0, min(hours, 24.0 * 365 * 20)) if hours == hours else None
             except (ValueError, TypeError):
                 hours = None
 
@@ -445,7 +452,13 @@ class AirframeViewSet(viewsets.ViewSet):
                 {"error": "LLM is not configured", "status": "llm_unavailable"},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
-        if type_code in CURATED_TYPE_CODES or AirframeTypeCard.objects.filter(type_code=type_code).exists():
+        # A FAILED card is not a card: the task and the daily generator both
+        # treat it as "retry", so the on-demand endpoint must too (it used to
+        # 409 forever once a single generation attempt had errored).
+        has_card = (
+            AirframeTypeCard.objects.filter(type_code=type_code).exclude(status=AirframeTypeCard.STATUS_FAILED).exists()
+        )
+        if type_code in CURATED_TYPE_CODES or has_card:
             return Response(
                 {"status": "exists", "type_code": type_code, "message": "A card already exists for this type."},
                 status=status.HTTP_409_CONFLICT,
@@ -665,9 +678,10 @@ class AirframeViewSet(viewsets.ViewSet):
         """
         import select
 
-        from skyspy.tasks.external_db import fetch_aircraft_info
-
         icao = pk.upper().strip().lstrip("~")
+        # Reject junk before it becomes an external lookup + a DB row.
+        if not re.fullmatch(r"[0-9A-F]{6}", icao):
+            return Response({"error": "Invalid ICAO hex code"}, status=status.HTTP_400_BAD_REQUEST)
         wait = request.query_params.get("wait", "false").lower() == "true"
 
         # Check cache first
@@ -678,8 +692,9 @@ class AirframeViewSet(viewsets.ViewSet):
         except AircraftInfo.DoesNotExist:
             pass
 
-        # Queue fetch
-        fetch_aircraft_info.delay(icao)
+        # Queue fetch — through the per-ICAO cooldown gate, so re-polling a
+        # failed/unknown hex can't fan out one external lookup per request.
+        self._requeue_airframe_fetch(icao)
 
         if wait:
             # Poll for result (up to 10 seconds) using database polling

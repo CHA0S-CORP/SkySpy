@@ -69,7 +69,7 @@ class TestAlertEvaluationPerformance:
         metrics = PerformanceMetrics(operation_name="eval_100_rules")
 
         # Disable notifications for performance test
-        with patch("skyspy.services.alerts.sync_emit"), patch.object(service, "_send_notification"):
+        with patch("skyspy.services.alerts.broadcast_alert_triggered"), patch.object(service, "_send_notification"):
             for _ in range(10):
                 # Clear cooldowns before each run
                 from skyspy.services.alert_cooldowns import cooldown_manager
@@ -107,7 +107,7 @@ class TestAlertEvaluationPerformance:
         aircraft_counts = [50, 100, 250, 500]
         results = {}
 
-        with patch("skyspy.services.alerts.sync_emit"), patch.object(service, "_send_notification"):
+        with patch("skyspy.services.alerts.broadcast_alert_triggered"), patch.object(service, "_send_notification"):
             for count in aircraft_counts:
                 aircraft_list = generate_aircraft_data(count)
                 metrics = PerformanceMetrics(operation_name=f"eval_{count}_aircraft")
@@ -153,7 +153,7 @@ class TestAlertEvaluationPerformance:
         total_time_ms = 0
         iterations = 5
 
-        with patch("skyspy.services.alerts.sync_emit"), patch.object(service, "_send_notification"):
+        with patch("skyspy.services.alerts.broadcast_alert_triggered"), patch.object(service, "_send_notification"):
             for _ in range(iterations):
                 from skyspy.services.alert_cooldowns import cooldown_manager
 
@@ -227,7 +227,7 @@ class TestComplexConditionEvaluation:
         aircraft_list = generate_aircraft_data(200)
         metrics = PerformanceMetrics(operation_name="deep_nested_eval")
 
-        with patch("skyspy.services.alerts.sync_emit"), patch.object(service, "_send_notification"):
+        with patch("skyspy.services.alerts.broadcast_alert_triggered"), patch.object(service, "_send_notification"):
             for _ in range(10):
                 from skyspy.services.alert_cooldowns import cooldown_manager
 
@@ -288,7 +288,7 @@ class TestComplexConditionEvaluation:
         aircraft_list = generate_aircraft_data(200)
         metrics = PerformanceMetrics(operation_name="many_groups_eval")
 
-        with patch("skyspy.services.alerts.sync_emit"), patch.object(service, "_send_notification"):
+        with patch("skyspy.services.alerts.broadcast_alert_triggered"), patch.object(service, "_send_notification"):
             for _ in range(10):
                 from skyspy.services.alert_cooldowns import cooldown_manager
 
@@ -348,7 +348,7 @@ class TestComplexConditionEvaluation:
         aircraft_list = generate_aircraft_data(200)
         metrics = PerformanceMetrics(operation_name="regex_eval")
 
-        with patch("skyspy.services.alerts.sync_emit"), patch.object(service, "_send_notification"):
+        with patch("skyspy.services.alerts.broadcast_alert_triggered"), patch.object(service, "_send_notification"):
             for _ in range(10):
                 from skyspy.services.alert_cooldowns import cooldown_manager
 
@@ -416,7 +416,7 @@ class TestGeographicBoundaryChecks:
 
         metrics = PerformanceMetrics(operation_name="distance_eval")
 
-        with patch("skyspy.services.alerts.sync_emit"), patch.object(service, "_send_notification"):
+        with patch("skyspy.services.alerts.broadcast_alert_triggered"), patch.object(service, "_send_notification"):
             for _ in range(10):
                 from skyspy.services.alert_cooldowns import cooldown_manager
 
@@ -480,7 +480,7 @@ class TestGeographicBoundaryChecks:
         aircraft_list = generate_aircraft_data(300)
         metrics = PerformanceMetrics(operation_name="geo_alt_eval")
 
-        with patch("skyspy.services.alerts.sync_emit"), patch.object(service, "_send_notification"):
+        with patch("skyspy.services.alerts.broadcast_alert_triggered"), patch.object(service, "_send_notification"):
             for _ in range(10):
                 from skyspy.services.alert_cooldowns import cooldown_manager
 
@@ -561,7 +561,7 @@ class TestTimeBasedConditions:
         aircraft_list = generate_aircraft_data(100)
         metrics = PerformanceMetrics(operation_name="schedule_check")
 
-        with patch("skyspy.services.alerts.sync_emit"), patch.object(service, "_send_notification"):
+        with patch("skyspy.services.alerts.broadcast_alert_triggered"), patch.object(service, "_send_notification"):
             for _ in range(10):
                 from skyspy.services.alert_cooldowns import cooldown_manager
 
@@ -618,7 +618,7 @@ class TestTimeBasedConditions:
         aircraft_list = generate_aircraft_data(100)
         metrics = PerformanceMetrics(operation_name="cooldown_check")
 
-        with patch("skyspy.services.alerts.sync_emit"), patch.object(service, "_send_notification"):
+        with patch("skyspy.services.alerts.broadcast_alert_triggered"), patch.object(service, "_send_notification"):
             # First run - all will trigger (no cooldowns)
             from skyspy.services.alert_cooldowns import cooldown_manager
 
@@ -682,7 +682,7 @@ class TestRuleCachePerformance:
 
         metrics = PerformanceMetrics(operation_name="cache_hit")
 
-        with patch("skyspy.services.alerts.sync_emit"), patch.object(service, "_send_notification"):
+        with patch("skyspy.services.alerts.broadcast_alert_triggered"), patch.object(service, "_send_notification"):
             for _ in range(10):
                 from skyspy.services.alert_cooldowns import cooldown_manager
 
@@ -724,7 +724,7 @@ class TestRuleCachePerformance:
         # Cache miss metrics
         miss_metrics = PerformanceMetrics(operation_name="cache_miss")
 
-        with patch("skyspy.services.alerts.sync_emit"), patch.object(service, "_send_notification"):
+        with patch("skyspy.services.alerts.broadcast_alert_triggered"), patch.object(service, "_send_notification"):
             for _ in range(5):
                 rule_cache.invalidate()  # Force cache miss
                 from skyspy.services.alert_cooldowns import cooldown_manager
@@ -751,7 +751,7 @@ class TestRuleCachePerformance:
         # Cache hit metrics
         hit_metrics = PerformanceMetrics(operation_name="cache_hit")
 
-        with patch("skyspy.services.alerts.sync_emit"), patch.object(service, "_send_notification"):
+        with patch("skyspy.services.alerts.broadcast_alert_triggered"), patch.object(service, "_send_notification"):
             # Warm cache
             rule_cache.get_active_rules()
 

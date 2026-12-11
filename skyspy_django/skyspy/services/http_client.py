@@ -8,8 +8,9 @@ primitives that were missing on several hot callers (Aviationstack,
 OpenSky-live, adsb.im routes, OpenFlights, HexDB):
 
 - **Retry** — tenacity exponential backoff on transient failures only
-  (timeouts, connect errors, 5xx). 4xx is never retried; 429 honors
-  ``Retry-After`` once before giving up to the caller.
+  (timeouts, connect errors, 5xx). 4xx is never retried; a 429 that carries a
+  ``Retry-After`` is waited out and re-sent exactly once, then given up to the
+  caller (a 429 with no ``Retry-After`` is given up immediately).
 - **Distributed rate limiting** — a fixed-window counter in the Django cache
   (Redis in prod), keyed per source, shared across every Celery worker and the
   ASGI process. Prevents a fleet of workers collectively blowing a source's
@@ -101,8 +102,23 @@ class RateLimitedError(Exception):
     """Raised when a source's local rate-limit window is exhausted."""
 
 
-class _RetryableHTTP(Exception):
-    """Internal marker so tenacity retries only transient upstream failures."""
+class _RetryableHTTP(httpx.HTTPError):
+    """Internal marker so tenacity retries only transient upstream failures.
+
+    Subclasses ``httpx.HTTPError`` on purpose: once the retry budget is spent
+    tenacity re-raises this, and the public wrappers (get_json/get_text/
+    post_json/head_ok/download) promise to swallow failures to None/False. As a
+    bare ``Exception`` it escaped every one of their ``except`` clauses, so a
+    persistent 5xx/429 raised into callers instead of returning None.
+    """
+
+
+class _RateLimitedHTTP(httpx.HTTPError):
+    """Upstream answered 429 and we are done waiting — NOT retried."""
+
+
+# Longest we will sleep on a server-sent Retry-After before the single re-send.
+_RETRY_AFTER_MAX_SECONDS = 30.0
 
 
 def _is_retryable(exc: BaseException) -> bool:
@@ -156,8 +172,9 @@ def _counts_as_breaker_failure(exc: BaseException) -> bool:
     "not found" / "bad request" — not a sign the source itself is unhealthy.
     Counting it would let a normal stream of 404s (e.g. hexdb's callsign-route
     for unknown callsigns, or an unknown hex) black out an otherwise-healthy
-    source for every other lookup. Connection/timeout errors and exhausted-retry
-    server errors (5xx / 429, which arrive here as _RetryableHTTP) do count.
+    source for every other lookup. Connection/timeout errors, exhausted-retry
+    server errors (5xx, which arrive here as _RetryableHTTP) and a 429 we gave
+    up on (_RateLimitedHTTP) do count.
     """
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code
@@ -216,6 +233,11 @@ def _request(
     if source and rate is not None and not rate_ok(source, rate[0], rate[1]):
         raise RateLimitedError(source)
 
+    def _send() -> httpx.Response:
+        return _get_client().request(
+            method, url, params=params, headers=headers, auth=auth, json=json_body, timeout=timeout
+        )
+
     @retry(
         stop=stop_after_attempt(max(1, retries)),
         wait=wait_exponential(multiplier=1, min=1, max=10),
@@ -223,15 +245,18 @@ def _request(
         reraise=True,
     )
     def _do() -> httpx.Response:
-        resp = _get_client().request(
-            method, url, params=params, headers=headers, auth=auth, json=json_body, timeout=timeout
-        )
+        resp = _send()
         if resp.status_code == 429:
-            # Honor Retry-After once, then let the caller decide.
+            # Honor Retry-After exactly once: wait it out and re-send a single
+            # time. Never hand a 429 to the tenacity loop — that used to sleep
+            # Retry-After AND back off AND retry, up to `retries` times (~90s of
+            # blocking on a source that just asked us to slow down).
             retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
-            if retry_after:
-                time.sleep(min(retry_after, 30))
-            raise _RetryableHTTP(f"429 from {url}")
+            if retry_after and retry_after > 0:
+                time.sleep(min(retry_after, _RETRY_AFTER_MAX_SECONDS))
+                resp = _send()
+            if resp.status_code == 429:
+                raise _RateLimitedHTTP(f"429 from {url}")
         if resp.status_code in _RETRYABLE_STATUS:
             raise _RetryableHTTP(f"{resp.status_code} from {url}")
         resp.raise_for_status()
@@ -300,6 +325,55 @@ def get_json(
     except (httpx.HTTPError, ConnectionError, OSError, ValueError) as e:
         logger.debug(f"GET {url} failed: {type(e).__name__}: {e}")
         return None
+
+
+def get_json_with_status(
+    url: str,
+    *,
+    source: str | None = None,
+    params: dict | None = None,
+    headers: dict | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
+    rate: tuple[int, int] | None = None,
+    auth: Any = None,
+) -> tuple[Any | None, int | None]:
+    """
+    Like :func:`get_json` but also reports HOW the request ended.
+
+    Returns ``(data, status_code)``. ``status_code`` is the upstream HTTP status
+    when the source actually answered (200 with JSON, or a 4xx such as 404), and
+    ``None`` when no usable answer was obtained — circuit open, local rate limit,
+    network/timeout failure, exhausted 5xx/429 retries, or an unparseable body.
+
+    Lets a caller tell "the source says this does not exist" (safe to negative-
+    cache for a long time) apart from "we could not ask" (must not be). Never raises.
+    """
+    try:
+        resp = _request(
+            "GET",
+            url,
+            source=source,
+            params=params,
+            headers=headers,
+            timeout=timeout,
+            retries=retries,
+            rate=rate,
+            auth=auth,
+        )
+        return resp.json(), resp.status_code
+    except (CircuitOpenError, RateLimitedError) as e:
+        logger.debug(f"Skipping {url}: {type(e).__name__}")
+        return None, None
+    except httpx.HTTPStatusError as e:
+        code = e.response.status_code
+        logger.debug(f"GET {url} failed: HTTP {code}")
+        # 4xx is a definitive answer (429 never reaches here: it is raised as
+        # _RateLimitedHTTP). A 5xx that somehow lands here is not.
+        return None, (code if 400 <= code < 500 else None)
+    except (httpx.HTTPError, ConnectionError, OSError, ValueError) as e:
+        logger.debug(f"GET {url} failed: {type(e).__name__}: {e}")
+        return None, None
 
 
 def get_text(

@@ -25,9 +25,10 @@ from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 
+from skyspy.api.params import parse_int
 from skyspy.api.throttles import UploadRateThrottle
 from skyspy.auth.authentication import APIKeyAuthentication, OptionalJWTAuthentication
-from skyspy.auth.permissions import FeatureBasedPermission, RequireAuthenticated
+from skyspy.auth.permissions import FeatureBasedPermission, RequirePermissions
 from skyspy.models import AudioTransmission
 from skyspy.serializers.audio import (
     AudioStatsSerializer,
@@ -55,7 +56,6 @@ class AudioViewSet(viewsets.ModelViewSet):
 
     authentication_classes = [OptionalJWTAuthentication, APIKeyAuthentication]
     permission_classes = [FeatureBasedPermission]
-    throttle_classes = [UploadRateThrottle]
 
     queryset = AudioTransmission.objects.all()
     serializer_class = AudioTransmissionSerializer
@@ -67,26 +67,40 @@ class AudioViewSet(viewsets.ModelViewSet):
     # Expensive/mutating actions (transcription is an LLM/STT workload) require an
     # authenticated user even in AUTH_MODE=public, so anonymous visitors can't queue
     # unbounded transcription jobs.
-    _AUTH_REQUIRED_ACTIONS = {"upload", "transcribe", "match_airframes", "create", "destroy"}
+    # Outside public mode the matching audio.* role permission is required too
+    # (bare authentication let a viewer upload/delete in hybrid/private mode).
+    _AUTH_REQUIRED_ACTIONS = {
+        "upload": "audio.upload",
+        "create": "audio.upload",
+        "transcribe": "audio.transcribe",
+        "match_airframes": "audio.transcribe",
+        "destroy": "audio.delete",
+    }
 
     def get_permissions(self):
-        if getattr(self, "action", None) in self._AUTH_REQUIRED_ACTIONS:
-            return [RequireAuthenticated()]
+        perm = self._AUTH_REQUIRED_ACTIONS.get(getattr(self, "action", None))
+        if perm:
+            return [RequirePermissions.with_perms(perm)()]
         return super().get_permissions()
+
+    def get_throttles(self):
+        # The upload budget applies to the expensive write actions only — as a
+        # class-level throttle it also rate-limited list/retrieve/stats reads to
+        # 10/min, starving the audio screen's polling.
+        if getattr(self, "action", None) in self._AUTH_REQUIRED_ACTIONS:
+            return [UploadRateThrottle()]
+        return super().get_throttles()
 
     def get_queryset(self):
         """Apply query filters."""
         queryset = super().get_queryset()
 
         # Time range filter
-        hours = self.request.query_params.get("hours")
-        if hours:
-            try:
-                hours = int(hours)
+        if self.request.query_params.get("hours"):
+            hours = parse_int(self.request.query_params, "hours", 0, min_value=0, max_value=24 * 365 * 5)
+            if hours:
                 cutoff = timezone.now() - timedelta(hours=hours)
                 queryset = queryset.filter(created_at__gte=cutoff)
-            except ValueError:
-                pass
 
         return queryset.order_by("-created_at")
 
@@ -412,14 +426,10 @@ class AudioViewSet(viewsets.ModelViewSet):
                 {"error": "Must provide callsign, operator_icao, or registration"}, status=status.HTTP_400_BAD_REQUEST
             )
 
-        try:
-            hours = int(request.query_params.get("hours", 24))
-            hours = min(hours, 720)  # Cap at 30 days
-        except (ValueError, TypeError):
-            hours = 24
+        hours = parse_int(request.query_params, "hours", 24, min_value=1, max_value=720)  # cap 30 days
         try:
             limit = int(request.query_params.get("limit", 10))
-            limit = min(limit, 1000)  # Cap at 1000
+            limit = max(1, min(limit, 1000))  # 1..1000 (a negative slice raises)
         except (ValueError, TypeError):
             limit = 10
 

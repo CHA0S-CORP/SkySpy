@@ -385,6 +385,14 @@ if AUTH_MODE == "private":
 elif AUTH_MODE == "hybrid":
     _DRF_PERMISSION_CLASSES = ["skyspy.auth.permissions.IsAuthenticatedOrPublic"]
 
+_num_proxies_raw = get_env("NUM_PROXIES", "1")
+try:
+    _NUM_PROXIES = int(_num_proxies_raw) if str(_num_proxies_raw).strip() != "" else None
+except ValueError:
+    _NUM_PROXIES = 1
+if _NUM_PROXIES is not None and _NUM_PROXIES < 0:
+    _NUM_PROXIES = 1
+
 REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": _DRF_PERMISSION_CLASSES,
     "DEFAULT_AUTHENTICATION_CLASSES": _DRF_AUTH_CLASSES,
@@ -421,7 +429,19 @@ REST_FRAMEWORK = {
         # so alert CRUD volume never shares the login `auth` bucket (which would
         # let rule browsing burn the brute-force login budget, and vice versa).
         "alert_write": get_env("API_THROTTLE_ALERT_WRITE", "60/minute"),
+        # LLM-backed endpoints (assistant ask/suggest/stream, NOTAM AI summary/brief).
+        "llm": get_env("API_THROTTLE_LLM", "20/minute"),
+        # Mobile / Cannonball position polling (~1 Hz clients).
+        "mobile_position": get_env("API_THROTTLE_MOBILE_POSITION", "120/minute"),
     },
+    # Number of trusted reverse proxies in front of Django. DRF throttles key
+    # anonymous callers by IP; with this unset DRF trusts the LEFT-most
+    # X-Forwarded-For entry, which the client controls — rotating that header
+    # mints a fresh throttle bucket per request (login brute-force, LLM, lookups).
+    # With N set, DRF takes the Nth address from the RIGHT (the one appended by
+    # the outermost trusted proxy). 1 = the bundled nginx. 0 = no proxy (use
+    # REMOTE_ADDR, ignore the header). Empty = legacy trust-the-header behavior.
+    "NUM_PROXIES": _NUM_PROXIES,
 }
 
 

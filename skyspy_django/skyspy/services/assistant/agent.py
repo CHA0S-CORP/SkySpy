@@ -16,9 +16,13 @@ import asyncio
 import json
 import logging
 import re
+import time
 
+from asgiref.sync import sync_to_async
 from django.conf import settings
 from langgraph.errors import GraphRecursionError
+
+from skyspy.services.assistant.tools import CTX_DETECT_CACHE_KEY as _CTX_DETECT_CACHE_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -391,9 +395,13 @@ COMPACT_SYSTEM_PROMPT = (
 _COMPACT_WINDOW_THRESHOLD = 16000
 
 # Auto-detected model window (vLLM /models max_model_len), cached so we don't
-# probe the endpoint on every request. Cache both hits and misses.
-_CTX_DETECT_CACHE_KEY = "assistant:detected_context_window"
+# probe the endpoint on every request (key shared with tools.py, which reads it
+# for the compact result cap). An ANSWER is cached for _CTX_DETECT_TTL — including
+# "this endpoint reports no window" (OpenAI/Ollama). A FAILED probe (endpoint
+# down/unreachable) is only cached briefly: pinning "unknown = assume large" for
+# 10 minutes made a small model run non-compact and overflow on every request.
 _CTX_DETECT_TTL = 600
+_CTX_DETECT_MISS_TTL = 30
 
 
 def _detect_context_window() -> int:
@@ -411,18 +419,25 @@ def _detect_context_window() -> int:
         from skyspy.services import http_client
 
         base = (getattr(settings, "LLM_API_URL", "") or "").rstrip("/")
-        window = 0
+        window, ttl = 0, _CTX_DETECT_TTL
         if base:
             api_key = getattr(settings, "LLM_API_KEY", "") or ""
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
-            data = (
-                http_client.get_json(f"{base}/models", source="assistant_ctx_probe", headers=headers, timeout=5) or {}
-            )
-            models = data.get("data") or []
-            wanted = getattr(settings, "ASSISTANT_MODEL", None) or getattr(settings, "LLM_MODEL", None)
-            row = next((m for m in models if m.get("id") == wanted), models[0] if models else {})
-            window = int(row.get("max_model_len") or 0)
-        cache.set(_CTX_DETECT_CACHE_KEY, window, _CTX_DETECT_TTL)
+            data = http_client.get_json(f"{base}/models", source="assistant_ctx_probe", headers=headers, timeout=5)
+            if not isinstance(data, dict):
+                # Probe failed (get_json returns None on any error) — retry soon.
+                ttl = _CTX_DETECT_MISS_TTL
+            else:
+                models = [m for m in (data.get("data") or []) if isinstance(m, dict)]
+                wanted = getattr(settings, "ASSISTANT_MODEL", None) or getattr(settings, "LLM_MODEL", None)
+                row = next((m for m in models if m.get("id") == wanted), None)
+                # Only fall back to "the" model when the endpoint serves exactly one
+                # (vLLM). Behind a multi-model proxy, guessing models[0] could apply
+                # a different model's window and wrongly flip compact mode.
+                if row is None and len(models) == 1:
+                    row = models[0]
+                window = int((row or {}).get("max_model_len") or 0)
+        cache.set(_CTX_DETECT_CACHE_KEY, window, ttl)
         return window
     except Exception as e:  # broad: detection is best-effort; unknown = assume large
         logger.debug(f"context-window autodetect failed: {type(e).__name__}: {e}")
@@ -473,6 +488,54 @@ def _max_steps() -> int:
 def _recursion_limit() -> int:
     # Each tool round is ~2 graph steps (model call + tool). Leave headroom.
     return _max_steps() * 2 + 2
+
+
+def _run_deadline() -> float | None:
+    """Monotonic deadline for the WHOLE agent run, from ASSISTANT_TIMEOUT.
+
+    ASSISTANT_TIMEOUT is also each model call's HTTP timeout, but a run is up to
+    MAX_STEPS sequential model+tool round-trips, so without a run-level deadline a
+    slow endpoint could hold a request for steps x timeout. None = no deadline
+    (timeout unset/<=0)."""
+    try:
+        timeout = float(getattr(settings, "ASSISTANT_TIMEOUT", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    return time.monotonic() + timeout if timeout > 0 else None
+
+
+# When the run deadline expires we still make ONE tool-less synthesis call from
+# the data already gathered (see _force_final_answer). Cap that call so the grace
+# period past ASSISTANT_TIMEOUT stays short and bounded.
+_TIMEOUT_SYNTHESIS_CAP_S = 30.0
+
+_RECURSION_APOLOGY = (
+    "I gathered a lot of data but couldn't settle on a final answer within my "
+    "step budget. Try narrowing the question, or raise ASSISTANT_MAX_STEPS."
+)
+_TIMEOUT_APOLOGY = (
+    "I ran out of time before settling on a final answer. Try narrowing the question, or raise ASSISTANT_TIMEOUT."
+)
+
+
+def _synthesis_timeout() -> float:
+    try:
+        configured = float(getattr(settings, "ASSISTANT_TIMEOUT", 60) or 60)
+    except (TypeError, ValueError):
+        configured = 60.0
+    return max(1.0, min(configured, _TIMEOUT_SYNTHESIS_CAP_S))
+
+
+def _prepare_run(query: str, context: str | None, history):
+    """Everything a run needs that touches Redis / the ORM / the model endpoint:
+    the agent graph, the composed messages and the recursion limit.
+
+    Synchronous on purpose. astream() calls it via sync_to_async so none of this
+    runs on the event loop — there the ORM reads in the briefing/station context
+    raised SynchronousOnlyOperation (silently dropping that grounding) and the
+    context-window probe was a blocking HTTP call stalling every other request."""
+    graph = _build_agent(query)
+    return graph, _build_messages(query, context, history), _recursion_limit()
 
 
 def _build_agent(query: str | None = None):
@@ -1220,7 +1283,9 @@ def _extract_usage(messages) -> dict | None:
     }
 
 
-def _force_final_answer(query: str, context: str | None, history, gathered: list[str]) -> str:
+def _force_final_answer(
+    query: str, context: str | None, history, gathered: list[str], timeout: float | None = None
+) -> str:
     """Last-resort synthesis when the tool-call budget is exhausted.
 
     The react agent hit the recursion limit mid-chain, so its last turn was a
@@ -1228,7 +1293,8 @@ def _force_final_answer(query: str, context: str | None, history, gathered: list
     throws away everything it already gathered. Instead make ONE more model call
     with NO tools bound, feeding the accumulated tool outputs, and ask it to
     answer directly from that data. Returns "" on any failure so the caller can
-    fall back to the apology string.
+    fall back to the apology string. ``timeout`` overrides the model-call timeout
+    (the run-deadline path passes a short one so its grace period stays bounded).
     """
     if not gathered:
         return ""
@@ -1240,15 +1306,18 @@ def _force_final_answer(query: str, context: str | None, history, gathered: list
             api_key=getattr(settings, "LLM_API_KEY", "") or "sk-noauth",
             model=getattr(settings, "ASSISTANT_MODEL", None) or settings.LLM_MODEL,
             temperature=0,
-            timeout=getattr(settings, "ASSISTANT_TIMEOUT", 60),
-            max_retries=1,
+            timeout=timeout if timeout is not None else getattr(settings, "ASSISTANT_TIMEOUT", 60),
+            max_retries=1 if timeout is None else 0,
         )
         # Cap total gathered data so the synthesis call can't itself overflow the
         # context window (esp. compact/RPi models).
         cap = int(getattr(settings, "ASSISTANT_MAX_RESULT_CHARS", 6000))
         blob = "\n\n".join(g for g in gathered if g)[: cap * 3]
-        messages = _normalize_history(history)
-        messages.append(
+        # System message FIRST and a single trailing user turn: strict chat
+        # templates (common on vLLM-served models) reject a system message that
+        # isn't first and two consecutive user turns, which silently turned this
+        # fallback into the bare apology.
+        messages = [
             {
                 "role": "system",
                 "content": (
@@ -1258,9 +1327,11 @@ def _force_final_answer(query: str, context: str | None, history, gathered: list
                     "interrupted — just answer."
                 ),
             }
+        ]
+        messages.extend(_normalize_history(history))
+        messages.append(
+            {"role": "user", "content": f"{_compose_query(query, context)}\n\nData gathered so far:\n{blob}"}
         )
-        messages.append({"role": "user", "content": _compose_query(query, context)})
-        messages.append({"role": "user", "content": f"Data gathered so far:\n{blob}"})
         out = llm.invoke(messages)
         return _as_str(getattr(out, "content", "")) or ""
     except Exception as e:  # broad: best-effort fallback; must never raise
@@ -1294,6 +1365,48 @@ def _log_routing_shadow(query: str, called) -> None:
         logger.debug("routing_shadow log failed: %s", e)
 
 
+def _result_from_messages(messages, answer) -> dict:
+    """The response fields derived from a (possibly partial) message list — tool
+    trace, cited airframes, photo/map renders and token usage."""
+    out = {
+        "answer": answer,
+        "steps": _summarize_steps(messages),
+        "sources": _extract_sources(messages),
+        "photos": _extract_photos(messages),
+        "maps": _extract_maps(messages),
+    }
+    usage = _extract_usage(messages)
+    if usage:
+        out["usage"] = usage
+    return out
+
+
+def _incomplete_result(
+    query, context, history, partial_messages, *, apology: str, timeout: float | None = None
+) -> dict:
+    """Finish a run that stopped before a final answer (step budget or deadline):
+    synthesize an answer from the tool data gathered so far, and still return the
+    steps/sources/photos/maps those tool calls produced (they used to be dropped,
+    so a map the agent had already fetched never rendered)."""
+    partial_messages = partial_messages or []
+    gathered = [obs for _name, obs, _args in _tool_messages(partial_messages)]
+    answer = _force_final_answer(query, context, history, gathered, timeout=timeout)
+    out = _result_from_messages(partial_messages, _strip_photo_urls(answer) if answer else apology)
+    out["status"] = "ok" if answer else "incomplete"
+    return out
+
+
+def _is_final_answer(messages) -> bool:
+    """True when the run's last message is the model's final answer (an AI turn
+    with text and no pending tool calls) rather than a mid-chain state."""
+    if not messages:
+        return False
+    last = messages[-1]
+    if last.__class__.__name__ not in ("AIMessage", "AIMessageChunk"):
+        return False
+    return not (getattr(last, "tool_calls", None) or []) and bool(_as_str(getattr(last, "content", "")).strip())
+
+
 def ask(query: str, context: str | None = None, history=None, user=None) -> dict:
     """
     Answer a question with the tool-calling agent (synchronous).
@@ -1303,8 +1416,16 @@ def ask(query: str, context: str | None = None, history=None, user=None) -> dict
     remembers earlier turns. ``user`` is the authenticated request user, bound for
     owner-scoped tools (e.g. my_alert_rules). Returns {answer, steps, sources,
     status}. Never raises.
+
+    ASSISTANT_TIMEOUT bounds the whole run: the deadline is checked after every
+    graph step, and on expiry the run finishes through the same tool-less
+    synthesis as the step-budget path. (A synchronous model call can't be
+    interrupted, so the worst case is the deadline plus the one call in flight —
+    itself capped at ASSISTANT_TIMEOUT — plus the short synthesis call.)
     """
-    query = (query or "").strip()
+    if not isinstance(query, str):
+        query = "" if query is None else str(query)
+    query = query.strip()
     if not query:
         return {"answer": None, "steps": [], "sources": [], "status": "empty_query"}
     if not is_available():
@@ -1313,38 +1434,41 @@ def ask(query: str, context: str | None = None, history=None, user=None) -> dict
     from skyspy.services.assistant.tools import reset_current_user, set_current_user
 
     token = set_current_user(user)
+    last_state = None
+    timed_out = False
     try:
-        graph = _build_agent(query)
+        deadline = _run_deadline()
+        graph, messages_in, recursion_limit = _prepare_run(query, context, history)
         # Stream state snapshots (not just the final return) so that if the agent
-        # hits the recursion limit we still hold the last full message state — and
-        # can synthesize a final answer from the tool data it already gathered
-        # instead of discarding everything.
-        last_state = None
-        for last_state in graph.stream(  # noqa: B007 — used after the loop (recursion fallback)
-            {"messages": _build_messages(query, context, history)},
+        # hits the recursion limit or the run deadline we still hold the last full
+        # message state — and can synthesize a final answer from the tool data it
+        # already gathered instead of discarding everything.
+        for last_state in graph.stream(  # noqa: B007 — used after the loop (fallbacks)
+            {"messages": messages_in},
             stream_mode="values",
-            config={"recursion_limit": _recursion_limit()},
+            config={"recursion_limit": recursion_limit},
         ):
-            pass
-        result = last_state or {}
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                break
+        result = last_state if isinstance(last_state, dict) else {}
+        if timed_out and not _is_final_answer(result.get("messages", [])):
+            logger.warning("assistant.ask hit ASSISTANT_TIMEOUT before a final answer")
+            return _incomplete_result(
+                query,
+                context,
+                history,
+                result.get("messages", []),
+                apology=_TIMEOUT_APOLOGY,
+                timeout=_synthesis_timeout(),
+            )
     except GraphRecursionError:
         # The agent chained more tool calls than ASSISTANT_MAX_STEPS allows without
         # settling on an answer. Force a final tool-less synthesis from the data
         # gathered so far rather than erroring out with a bare apology.
         logger.warning("assistant.ask hit recursion limit (%s steps)", _recursion_limit())
-        partial_messages = (last_state or {}).get("messages", []) if isinstance(last_state, dict) else []
-        gathered = [obs for _name, obs, _args in _tool_messages(partial_messages)]
-        answer = _force_final_answer(query, context, history, gathered)
-        return {
-            "answer": answer
-            or (
-                "I gathered a lot of data but couldn't settle on a final answer within my "
-                "step budget. Try narrowing the question, or raise ASSISTANT_MAX_STEPS."
-            ),
-            "steps": [],
-            "sources": [],
-            "status": "incomplete" if not answer else "ok",
-        }
+        partial_messages = last_state.get("messages", []) if isinstance(last_state, dict) else []
+        return _incomplete_result(query, context, history, partial_messages, apology=_RECURSION_APOLOGY)
     except Exception as e:  # broad: agent/LLM/endpoint failure modes are unknowable
         logger.warning(f"assistant.ask failed: {type(e).__name__}: {e}")
         return {"answer": None, "steps": [], "sources": [], "status": "error", "error": str(e)}
@@ -1354,7 +1478,9 @@ def ask(query: str, context: str | None = None, history=None, user=None) -> dict
     messages = result.get("messages", [])
     _log_routing_shadow(query, {n for n, _o, _a in _tool_messages(messages)})
     answer = _strip_photo_urls(_as_str(getattr(messages[-1], "content", ""))) if messages else None
-    usage = _extract_usage(messages)
+    out = _result_from_messages(messages, answer)
+    out["status"] = "ok"
+    usage = out.get("usage")
     if usage:
         logger.info(
             "assistant.ask usage: %s in / %s out tokens (%s)",
@@ -1362,17 +1488,22 @@ def ask(query: str, context: str | None = None, history=None, user=None) -> dict
             usage["output_tokens"],
             usage["model"],
         )
-    out = {
-        "answer": answer,
-        "steps": _summarize_steps(messages),
-        "sources": _extract_sources(messages),
-        "photos": _extract_photos(messages),
-        "maps": _extract_maps(messages),
-        "status": "ok",
-    }
-    if usage:
-        out["usage"] = usage
     return out
+
+
+async def _next_event(events, deadline: float | None):
+    """Await the next agent event, bounded by the run deadline.
+
+    The deadline is applied per ``__anext__`` (not as one ``asyncio.timeout``
+    block around the loop) because astream() yields between events: a timeout
+    scope spanning a ``yield`` would fire while the consumer — not this
+    generator — is running. Raises TimeoutError when the deadline has passed."""
+    if deadline is None:
+        return await events.__anext__()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("assistant run deadline exceeded")
+    return await asyncio.wait_for(events.__anext__(), remaining)
 
 
 async def astream(query: str, context: str | None = None, history=None, user=None):
@@ -1386,8 +1517,13 @@ async def astream(query: str, context: str | None = None, history=None, user=Non
     ``context`` is optional page background; ``history`` is the prior conversation
     ([{role, content}, ...]) so the agent remembers earlier turns. ``user`` is the
     authenticated request user, bound for owner-scoped tools.
+
+    ASSISTANT_TIMEOUT bounds the whole run; on expiry the stream still ends with a
+    ``final`` event (partial text, or a synthesis from the gathered tool data).
     """
-    query = (query or "").strip()
+    if not isinstance(query, str):
+        query = "" if query is None else str(query)
+    query = query.strip()
     if not query:
         yield {"type": "error", "message": "empty query"}
         return
@@ -1397,9 +1533,13 @@ async def astream(query: str, context: str | None = None, history=None, user=Non
 
     from skyspy.services.assistant.tools import reset_current_user, set_current_user
 
+    deadline = _run_deadline()
     token = set_current_user(user)
     try:
-        graph = _build_agent(query)
+        # Off the event loop: building the agent + messages does blocking Redis,
+        # ORM and (context-window probe) HTTP work. sync_to_async copies the
+        # current context, so the bound user stays visible.
+        graph, messages_in, recursion_limit = await sync_to_async(_prepare_run)(query, context, history)
     except Exception as e:  # broad: construction can fail on bad config
         logger.warning(f"assistant.astream build failed: {type(e).__name__}: {e}")
         reset_current_user(token)
@@ -1409,8 +1549,8 @@ async def astream(query: str, context: str | None = None, history=None, user=Non
     final_text, seen_sources, sources, photos, maps = [], set(), [], [], []
     # Model turns seen at on_chat_model_end, kept for token-usage accounting.
     model_turns: list = []
-    # Raw tool outputs, kept so a recursion-limit hit can synthesize a final answer
-    # from the data already gathered instead of apologizing (see except below).
+    # Raw tool outputs, kept so a recursion-limit / deadline hit can synthesize a
+    # final answer from the data already gathered instead of apologizing.
     gathered: list[str] = []
     # Tool names actually called this run — for shadow-mode routing-recall logging.
     called_tools: set = set()
@@ -1418,12 +1558,18 @@ async def astream(query: str, context: str | None = None, history=None, user=Non
     # last model turn, captured at on_chat_model_end. Without it final.answer would
     # be "" on non-streaming endpoints even though sync ask() returns text.
     last_model_text = ""
+    events = None
     try:
-        async for event in graph.astream_events(
-            {"messages": _build_messages(query, context, history)},
+        events = graph.astream_events(
+            {"messages": messages_in},
             version="v2",
-            config={"recursion_limit": _recursion_limit()},
-        ):
+            config={"recursion_limit": recursion_limit},
+        ).__aiter__()
+        while True:
+            try:
+                event = await _next_event(events, deadline)
+            except StopAsyncIteration:
+                break
             kind = event.get("event")
             if kind == "on_tool_start":
                 # Any tokens streamed before a tool call are intermediate reasoning,
@@ -1485,18 +1631,27 @@ async def astream(query: str, context: str | None = None, history=None, user=Non
         # The agent chained more tool calls than ASSISTANT_MAX_STEPS allows without
         # settling on an answer. Don't discard what already streamed — fall through
         # and finalize with whatever tokens/sources/photos/maps we accumulated.
-        logger.warning("assistant.astream hit recursion limit (%s steps)", _recursion_limit())
+        logger.warning("assistant.astream hit recursion limit (%s steps)", recursion_limit)
         if not final_text:
             # Synthesize a final answer from the gathered tool data (blocking LLM
             # call, so off-thread to avoid stalling the event loop).
             synthesized = await asyncio.to_thread(_force_final_answer, query, context, history, gathered)
-            final_text.append(
-                synthesized
-                or (
-                    "I gathered a lot of data but couldn't settle on a final answer within my "
-                    "step budget. Try narrowing the question, or raise ASSISTANT_MAX_STEPS."
-                )
+            final_text.append(synthesized or _RECURSION_APOLOGY)
+    except TimeoutError:
+        # ASSISTANT_TIMEOUT expired for the whole run. wait_for already cancelled
+        # the in-flight step; close the event stream, then finish like the
+        # step-budget path: keep any streamed text, else synthesize from the tool
+        # data gathered so far (short, capped call) rather than erroring.
+        logger.warning("assistant.astream hit ASSISTANT_TIMEOUT before a final answer")
+        try:
+            await events.aclose()
+        except Exception as e:  # broad: best-effort cleanup of an already-cancelled stream
+            logger.debug("assistant.astream event-stream close failed: %s", e)
+        if not final_text:
+            synthesized = await asyncio.to_thread(
+                _force_final_answer, query, context, history, gathered, _synthesis_timeout()
             )
+            final_text.append(synthesized or _TIMEOUT_APOLOGY)
     except Exception as e:  # broad: streaming loop must end cleanly
         logger.warning(f"assistant.astream failed: {type(e).__name__}: {e}")
         yield {"type": "error", "message": str(e)}

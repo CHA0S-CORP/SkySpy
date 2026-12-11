@@ -6,6 +6,24 @@ from django.contrib import admin, messages
 from django.utils import timezone
 
 
+def _invalidate_alert_rule_cache(queryset) -> None:
+    """Invalidate the compiled alert-rule cache after a bulk AlertRule update.
+
+    queryset.update() bypasses post_save, so the evaluator would otherwise keep
+    firing a rule an admin just disabled (or never pick up one just enabled).
+    No-op for every other model these shared actions are attached to.
+    """
+    from skyspy.models import AlertRule
+
+    if queryset.model is not AlertRule:
+        return
+    from django.db import transaction
+
+    from skyspy.services.alert_rule_cache import rule_cache
+
+    transaction.on_commit(rule_cache.invalidate)
+
+
 @admin.action(description="Acknowledge selected items")
 def acknowledge_selected(modeladmin, request, queryset):
     """Mark selected items as acknowledged."""
@@ -17,6 +35,7 @@ def acknowledge_selected(modeladmin, request, queryset):
 def enable_selected(modeladmin, request, queryset):
     """Enable selected items."""
     updated = queryset.update(enabled=True)
+    _invalidate_alert_rule_cache(queryset)
     modeladmin.message_user(request, f"{updated} item(s) enabled.", messages.SUCCESS)
 
 
@@ -24,6 +43,7 @@ def enable_selected(modeladmin, request, queryset):
 def disable_selected(modeladmin, request, queryset):
     """Disable selected items."""
     updated = queryset.update(enabled=False)
+    _invalidate_alert_rule_cache(queryset)
     modeladmin.message_user(request, f"{updated} item(s) disabled.", messages.SUCCESS)
 
 

@@ -1022,3 +1022,63 @@ class SyncDatabasesTests(TestCase):
         self.assertEqual(info.icao_hex, "ABC123")
         self.assertEqual(info.registration, "N12345")
         self.assertEqual(info.type_code, "B738")
+
+
+# =============================================================================
+# Regression: upstream bulk-database formats (verified against the live files)
+# =============================================================================
+
+
+class TestTar1090Flags:
+    """tar1090-db's flags column is a positional 0/1 string, not a decimal bitmask."""
+
+    def test_positional_flags(self):
+        parse = external_db._parse_tar1090_flags
+        # (military, interesting, pia, ladd)
+        assert parse("10") == (True, False, False, False)
+        assert parse("01") == (False, True, False, False)
+        assert parse("11") == (True, True, False, False)
+        assert parse("0010") == (False, False, True, False)
+        assert parse("0001") == (False, False, False, True)
+        assert parse("0101") == (False, True, False, True)
+        assert parse("1001") == (True, False, False, True)
+        assert parse("00") == (False, False, False, False)
+        assert parse("") == (False, False, False, False)
+        assert parse(None) == (False, False, False, False)
+
+
+class TestAdsbxEntry:
+    """ADS-B Exchange basic-ac-db rows use reg / icaotype / ownop / faa_pia / faa_ladd."""
+
+    def test_live_key_spellings(self):
+        record = external_db._parse_adsbx_entry(
+            {
+                "icao": "a12345",
+                "reg": "N12345",
+                "icaotype": "B738",
+                "year": "2015",
+                "manufacturer": "Boeing",
+                "model": "737-8H4",
+                "ownop": "SOUTHWEST AIRLINES CO",
+                "faa_pia": False,
+                "faa_ladd": True,
+                "short_type": "L2J",
+                "mil": False,
+            }
+        )
+        assert record["registration"] == "N12345"
+        assert record["type_code"] == "B738"
+        assert record["owner"] == "SOUTHWEST AIRLINES CO"
+        assert record["manufacturer"] == "Boeing"
+        assert record["model"] == "737-8H4"
+        assert record["category"] == "L2J"
+        assert record["is_ladd"] is True
+        assert record["is_pia"] is False
+        assert record["is_military"] is False
+        assert record["source"] == "adsbx"
+
+    def test_legacy_key_spellings_still_accepted(self):
+        record = external_db._parse_adsbx_entry({"icao": "ABC123", "r": "N67890", "t": "A320", "mil": True})
+        assert record["registration"] == "N67890"
+        assert record["type_code"] == "A320"
+        assert record["is_military"] is True

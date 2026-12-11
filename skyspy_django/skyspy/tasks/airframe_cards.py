@@ -27,7 +27,11 @@ def generate_airframe_type_card(type_code: str, force: bool = False) -> dict:
     tc = (type_code or "").upper().strip()
     if not tc:
         return {"status": "skipped", "reason": "no_type_code"}
-    if not force and AirframeTypeCard.objects.filter(type_code=tc).exists():
+    # A stored "failed" row is a retry marker, not a card — regenerate over it.
+    if (
+        not force
+        and AirframeTypeCard.objects.filter(type_code=tc).exclude(status=AirframeTypeCard.STATUS_FAILED).exists()
+    ):
         return {"status": "exists", "type_code": tc}
 
     sample = None

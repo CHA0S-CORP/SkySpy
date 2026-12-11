@@ -375,46 +375,79 @@ def download_adsbx_database() -> Path | None:
         return None
 
 
+def _adsbx_first(entry: dict, *keys):
+    """First of ``keys`` present with a non-empty value."""
+    for key in keys:
+        value = entry.get(key)
+        if value is not None and value != "":
+            return value
+    return None
+
+
+def _parse_adsbx_entry(entry: dict) -> dict:
+    """Map one ADS-B Exchange basic-ac-db row to our record shape.
+
+    The published file (verified against the live download) is newline-delimited
+    JSON with keys ``icao, reg, icaotype, year, manufacturer, model, ownop,
+    faa_pia, faa_ladd, short_type, mil``. The loader used to read ``r`` / ``t`` /
+    ``ownOp`` / ``category`` — none of which exist — so every ADSBX record came
+    in with no registration, type or operator and PIA/LADD were never set. The
+    old spellings are still accepted as a fallback.
+
+    ``ownop`` is the owner/operator NAME (not a 4-letter ICAO airline code), so it
+    is exposed as ``owner``: fill-if-empty merging keeps the FAA registry owner
+    authoritative for US airframes while non-US ones gain an owner/operator name.
+    """
+    return {
+        "registration": _adsbx_first(entry, "reg", "r"),
+        "type_code": _adsbx_first(entry, "icaotype", "t"),
+        "owner": _adsbx_first(entry, "ownop", "ownOp"),
+        "year_built": _safe_int(entry.get("year")),
+        "manufacturer": _adsbx_first(entry, "manufacturer"),
+        "model": _adsbx_first(entry, "model"),
+        "is_military": bool(entry.get("mil", False)),
+        "is_pia": bool(entry.get("faa_pia", False)),
+        "is_ladd": bool(entry.get("faa_ladd", False)),
+        "category": _adsbx_first(entry, "short_type", "category"),
+        "source": "adsbx",
+    }
+
+
 def _load_adsbx_json(path: Path) -> int:
     """Load ADSBX JSON into memory."""
     global _adsbx_db
 
+    # Parse into a fresh dict and swap it in only on success. Clearing the live
+    # dict first meant a truncated/corrupt download left the process with an
+    # EMPTY database (while metadata still said "loaded") until the next sync.
+    loaded: dict[str, dict] = {}
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        first_char = f.read(1)
+        f.seek(0)
+
+        if first_char == "[":
+            data = json.load(f)
+        else:
+            data = []
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        data.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        icao = (entry.get("icao") or "").upper()
+        if not icao or len(icao) != 6:
+            continue
+        loaded[icao] = _parse_adsbx_entry(entry)
+
     with _adsbx_lock:
         _adsbx_db.clear()
-
-        with gzip.open(path, "rt", encoding="utf-8") as f:
-            first_char = f.read(1)
-            f.seek(0)
-
-            if first_char == "[":
-                data = json.load(f)
-            else:
-                data = []
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        try:
-                            data.append(json.loads(line))
-                        except json.JSONDecodeError:
-                            continue
-
-        for entry in data:
-            icao = (entry.get("icao") or "").upper()
-            if not icao or len(icao) != 6:
-                continue
-
-            _adsbx_db[icao] = {
-                "registration": entry.get("r"),
-                "type_code": entry.get("t"),
-                "operator_icao": entry.get("ownOp"),
-                "year_built": _safe_int(entry.get("year")),
-                "manufacturer": entry.get("manufacturer"),
-                "model": entry.get("model"),
-                "is_military": entry.get("mil", False),
-                "category": entry.get("category"),
-                "source": "adsbx",
-            }
-
+        _adsbx_db.update(loaded)
         return len(_adsbx_db)
 
 
@@ -444,7 +477,9 @@ def load_adsbx_database(auto_download: bool = True) -> bool:
         logger.info(f"Loaded {count:,} aircraft from ADS-B Exchange in {duration:.1f}s")
         return True
 
-    except (OSError, ValueError, json.JSONDecodeError) as e:
+    except (OSError, EOFError, ValueError, json.JSONDecodeError) as e:
+        # EOFError: a truncated gzip ("Compressed file ended before the
+        # end-of-stream marker") is not an OSError.
         logger.error(f"Failed to load ADS-B Exchange database: {type(e).__name__}: {e}")
         return False
 
@@ -483,41 +518,57 @@ def download_tar1090_database() -> Path | None:
         return None
 
 
+def _parse_tar1090_flags(raw: str | None) -> tuple[bool, bool, bool, bool]:
+    """(military, interesting, pia, ladd) from a tar1090-db CSV flags column.
+
+    The column is a POSITIONAL string of 0/1 characters — char 0 military, 1
+    interesting, 2 PIA, 3 LADD — e.g. "10" military, "01" interesting, "0010"
+    PIA, "0001" LADD (verified against the live aircraft.csv.gz; this is how
+    readsb loads it). It is NOT a decimal bitmask: int("10") == 0b1010 used to
+    flag every military airframe as interesting+LADD (and not military), and
+    int("0001") == 1 flagged every LADD airframe as military.
+    """
+    flags = (raw or "").strip()
+
+    def bit(index: int) -> bool:
+        return len(flags) > index and flags[index] == "1"
+
+    return bit(0), bit(1), bit(2), bit(3)
+
+
 def _load_tar1090_csv(path: Path) -> int:
     """Load tar1090 CSV into memory."""
     global _tar1090_db
 
+    # Build then swap (see _load_adsbx_json): never leave the live dict empty
+    # because the new file failed to parse.
+    loaded: dict[str, dict] = {}
+    with gzip.open(path, "rt", encoding="utf-8", errors="replace") as f:
+        reader = csv.reader(f, delimiter=";")
+        for row in reader:
+            if len(row) < 2:
+                continue
+            icao = row[0].strip().upper()
+            if len(icao) != 6:
+                continue
+
+            registration = row[1].strip() if row[1] else None
+            type_code = row[2].strip() if len(row) > 2 and row[2] else None
+            military, interesting, pia, ladd = _parse_tar1090_flags(row[3] if len(row) > 3 else None)
+
+            loaded[icao] = {
+                "registration": registration,
+                "type_code": type_code,
+                "is_military": military,
+                "is_interesting": interesting,
+                "is_pia": pia,
+                "is_ladd": ladd,
+                "source": "tar1090",
+            }
+
     with _tar1090_lock:
         _tar1090_db.clear()
-
-        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as f:
-            reader = csv.reader(f, delimiter=";")
-            for row in reader:
-                if len(row) < 2:
-                    continue
-
-                icao = row[0].strip().upper()
-                if len(icao) != 6:
-                    continue
-
-                registration = row[1].strip() if row[1] else None
-                type_code = row[2].strip() if len(row) > 2 and row[2] else None
-
-                try:
-                    db_flags = int(row[3]) if len(row) > 3 and row[3] else 0
-                except ValueError:
-                    db_flags = 0
-
-                _tar1090_db[icao] = {
-                    "registration": registration,
-                    "type_code": type_code,
-                    "is_military": bool(db_flags & 1),
-                    "is_interesting": bool(db_flags & 2),
-                    "is_pia": bool(db_flags & 4),
-                    "is_ladd": bool(db_flags & 8),
-                    "source": "tar1090",
-                }
-
+        _tar1090_db.update(loaded)
         return len(_tar1090_db)
 
 
@@ -547,7 +598,7 @@ def load_tar1090_database(auto_download: bool = True) -> bool:
         logger.info(f"Loaded {count:,} aircraft from tar1090-db in {duration:.1f}s")
         return True
 
-    except (OSError, ValueError) as e:
+    except (OSError, EOFError, ValueError, csv.Error) as e:
         logger.error(f"Failed to load tar1090-db: {type(e).__name__}: {e}")
         return False
 
@@ -1474,15 +1525,41 @@ def sync_databases_to_postgres():
         logger.error(f"Error syncing external databases to Postgres: {type(e).__name__}: {e}")
 
 
+# Identity fields the bulk sync must never overwrite with NULL (see _bulk_upsert_batch).
+_SYNC_KEEP_IF_NULL_FIELDS = ("manufacturer", "model", "type_code", "operator")
+
+
 def _bulk_upsert_batch(batch: list[dict]):
     """Perform a bulk upsert of aircraft data using Django ORM."""
     if not batch:
         return
 
+    # The upsert below writes EXCLUDED.<col> for every update field, so a None in
+    # the merged local record would blank a value another path already resolved —
+    # most visibly manufacturer/model/type from the one-time external-API identity
+    # gap-fill (aircraft_info._gap_fill_identity), which is never re-run because
+    # extra_data.identity_enriched stays set. Carry the stored value forward
+    # whenever the local databases have nothing for these fields.
+    existing: dict[str, dict] = {}
+    try:
+        existing = {
+            row["icao_hex"]: row
+            for row in AircraftInfo.objects.filter(icao_hex__in=[info["icao_hex"] for info in batch]).values(
+                "icao_hex", *_SYNC_KEEP_IF_NULL_FIELDS
+            )
+        }
+    except DatabaseError as e:
+        logger.warning(f"Could not read existing aircraft rows before upsert: {type(e).__name__}: {e}")
+
     # Create model instances
     instances = []
     for info in batch:
         icao_hex = info.pop("icao_hex")
+        current = existing.get(icao_hex)
+        if current:
+            for field in _SYNC_KEEP_IF_NULL_FIELDS:
+                if info.get(field) in (None, "") and current.get(field) not in (None, ""):
+                    info[field] = current[field]
         instances.append(AircraftInfo(icao_hex=icao_hex, **info))
 
     # Use bulk_create with update_conflicts for efficient upsert

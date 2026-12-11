@@ -6,6 +6,7 @@ import logging
 from datetime import timedelta
 from math import cos, pi
 
+from django.conf import settings
 from django.contrib.gis.geos import Point
 from django.contrib.gis.measure import D
 from django.core.cache import cache
@@ -16,6 +17,7 @@ from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
+from skyspy.api.params import parse_int
 from skyspy.api.throttles import ExternalLookupRateThrottle, GeodataRateThrottle, WeatherRateThrottle
 from skyspy.auth.authentication import APIKeyAuthentication, OptionalJWTAuthentication
 from skyspy.auth.permissions import CanUseLLM, FeatureBasedPermission
@@ -36,6 +38,18 @@ from skyspy.serializers.aviation import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _fnum(value) -> float:
+    """float() that also rejects nan/inf (raises ValueError).
+
+    ``float("nan")`` parses fine but poisons min()/bbox math and makes PostGIS
+    ``Point``/``D`` raise — a 500. Callers already catch ValueError/TypeError.
+    """
+    number = float(value)
+    if number != number or number in (float("inf"), float("-inf")):
+        raise ValueError("non-finite number")
+    return number
 
 
 class AviationViewSet(viewsets.ViewSet):
@@ -125,15 +139,15 @@ class AviationViewSet(viewsets.ViewSet):
         lat = request.query_params.get("lat")
         lon = request.query_params.get("lon")
         try:
-            radius_nm = float(request.query_params.get("radius_nm", 500))
-            radius_nm = min(radius_nm, 1000)  # Cap at 1000nm
+            radius_nm = _fnum(request.query_params.get("radius_nm", 500))
+            radius_nm = max(0.0, min(radius_nm, 1000))  # Cap at 1000nm
         except (ValueError, TypeError):
             radius_nm = 500
 
         if lat and lon:
             try:
-                lat = float(lat)
-                lon = float(lon)
+                lat = _fnum(lat)
+                lon = _fnum(lon)
             except (ValueError, TypeError):
                 lat = None
                 lon = None
@@ -173,11 +187,7 @@ class AviationViewSet(viewsets.ViewSet):
         from skyspy.services import weather_cache
 
         icao = request.query_params.get("icao")
-        try:
-            hours = int(request.query_params.get("hours", 2))
-            hours = min(hours, 720)  # Cap at 30 days
-        except (ValueError, TypeError):
-            hours = 2
+        hours = parse_int(request.query_params, "hours", 2, min_value=1, max_value=720)
 
         if icao:
             # Fetch METARs for specific station
@@ -188,18 +198,21 @@ class AviationViewSet(viewsets.ViewSet):
             lon = request.query_params.get("lon")
             try:
                 # Accept both 'radius' and 'radius_nm' for frontend compatibility
-                radius_nm = float(request.query_params.get("radius", request.query_params.get("radius_nm", 200)))
-                radius_nm = min(radius_nm, 1000)  # Cap at 1000nm
+                radius_nm = _fnum(request.query_params.get("radius", request.query_params.get("radius_nm", 200)))
+                radius_nm = max(0.0, min(radius_nm, 1000))  # Cap at 1000nm
             except (ValueError, TypeError):
                 radius_nm = 200
 
             if lat and lon:
                 try:
-                    lat = float(lat)
-                    lon = float(lon)
+                    lat = _fnum(lat)
+                    lon = _fnum(lon)
                 except (ValueError, TypeError):
                     lat = None
                     lon = None
+            else:
+                lat = None  # one of the pair missing/blank: don't leave a str behind
+                lon = None
 
             if lat is not None and lon is not None:
                 lat_delta = radius_nm / 60
@@ -238,18 +251,21 @@ class AviationViewSet(viewsets.ViewSet):
         lon = request.query_params.get("lon")
         try:
             # Accept both 'radius' and 'radius_nm' for frontend compatibility
-            radius_nm = float(request.query_params.get("radius", request.query_params.get("radius_nm", 200)))
-            radius_nm = min(radius_nm, 1000)  # Cap at 1000nm
+            radius_nm = _fnum(request.query_params.get("radius", request.query_params.get("radius_nm", 200)))
+            radius_nm = max(0.0, min(radius_nm, 1000))  # Cap at 1000nm
         except (ValueError, TypeError):
             radius_nm = 200
 
         if lat and lon:
             try:
-                lat = float(lat)
-                lon = float(lon)
+                lat = _fnum(lat)
+                lon = _fnum(lon)
             except (ValueError, TypeError):
                 lat = None
                 lon = None
+        else:
+            lat = None  # one of the pair missing/blank: don't leave a str behind
+            lon = None
 
         if lat is not None and lon is not None:
             lat_delta = radius_nm / 60
@@ -284,11 +300,7 @@ class AviationViewSet(viewsets.ViewSet):
     def pireps(self, request):
         """Get PIREP data with optional spatial filtering."""
 
-        try:
-            hours = int(request.query_params.get("hours", 6))
-            hours = min(hours, 720)  # Cap at 30 days
-        except (ValueError, TypeError):
-            hours = 6
+        hours = parse_int(request.query_params, "hours", 6, min_value=1, max_value=720)
         lat_str = request.query_params.get("lat")
         lon_str = request.query_params.get("lon")
         radius_str = request.query_params.get("radius", request.query_params.get("radius_nm", "500"))
@@ -307,9 +319,9 @@ class AviationViewSet(viewsets.ViewSet):
         # radius over the geography(Point) geom, GiST index-accelerated.
         if lat_str and lon_str:
             try:
-                lat = float(lat_str)
-                lon = float(lon_str)
-                radius = float(radius_str) if radius_str else 500
+                lat = _fnum(lat_str)
+                lon = _fnum(lon_str)
+                radius = max(0.0, min(_fnum(radius_str) if radius_str else 500, 1000))
 
                 query = query.filter(geom__dwithin=(Point(lon, lat, srid=4326), D(nm=radius)))
             except (ValueError, TypeError):
@@ -389,9 +401,15 @@ class AviationViewSet(viewsets.ViewSet):
         """Generic LLM explainer for any supported aviation text kind."""
         from skyspy.services import aviation_llm
 
-        kind = (request.data.get("kind") or "").strip()
-        text = request.data.get("text") or ""
-        context = request.data.get("context") if isinstance(request.data.get("context"), dict) else None
+        data = request.data if isinstance(request.data, dict) else {}
+        kind = data.get("kind") or ""
+        text = data.get("text") or ""
+        if not isinstance(kind, str) or not isinstance(text, str):
+            return Response({"error": "kind and text must be strings"}, status=status.HTTP_400_BAD_REQUEST)
+        kind = kind.strip()
+        if len(text) > 20_000:
+            return Response({"error": "text is too long"}, status=status.HTTP_400_BAD_REQUEST)
+        context = data.get("context") if isinstance(data.get("context"), dict) else None
 
         if not text.strip():
             return Response({"error": "text is required"}, status=status.HTTP_400_BAD_REQUEST)
@@ -493,15 +511,22 @@ class AviationViewSet(viewsets.ViewSet):
         """Turbulence risk for a single lat/lon/alt point (G-AIRMET + PIREP + shear)."""
         from skyspy.services.turbulence import assess_turbulence
 
-        try:
-            lat = float(request.query_params["lat"])
-            lon = float(request.query_params["lon"])
-        except (KeyError, ValueError, TypeError):
-            return Response({"error": "lat and lon are required"}, status=status.HTTP_400_BAD_REQUEST)
+        if "lat" not in request.query_params and "lon" not in request.query_params:
+            # No point given: assess the receiver location. Lets anonymous
+            # sessions (whose feeder coordinates are stripped from
+            # /system/status) still get the sector readout.
+            lat = float(settings.FEEDER_LAT)
+            lon = float(settings.FEEDER_LON)
+        else:
+            try:
+                lat = _fnum(request.query_params["lat"])
+                lon = _fnum(request.query_params["lon"])
+            except (KeyError, ValueError, TypeError):
+                return Response({"error": "lat and lon are required"}, status=status.HTTP_400_BAD_REQUEST)
 
         alt = request.query_params.get("alt")
         try:
-            alt = float(alt) if alt not in (None, "") else None
+            alt = _fnum(alt) if alt not in (None, "") else None
         except (ValueError, TypeError):
             alt = None
 
@@ -552,15 +577,15 @@ class AviationViewSet(viewsets.ViewSet):
         lon = request.query_params.get("lon")
         try:
             # Accept both 'radius' and 'radius_nm' for frontend compatibility
-            radius_nm = float(request.query_params.get("radius", request.query_params.get("radius_nm", 100)))
-            radius_nm = min(radius_nm, 1000)  # Cap at 1000nm
+            radius_nm = _fnum(request.query_params.get("radius", request.query_params.get("radius_nm", 100)))
+            radius_nm = max(0.0, min(radius_nm, 1000))  # Cap at 1000nm
         except (ValueError, TypeError):
             radius_nm = 100
 
         if lat and lon:
             try:
-                lat = float(lat)
-                lon = float(lon)
+                lat = _fnum(lat)
+                lon = _fnum(lon)
                 lat_delta = radius_nm / 60
                 # cos(lat) longitude correction so the box isn't too narrow E/W
                 # at higher latitudes (parity with the Socket.IO handler; boundaries
@@ -601,16 +626,16 @@ class AviationViewSet(viewsets.ViewSet):
         from skyspy.services import wildfires as wildfire_service
 
         try:
-            lat = float(request.query_params.get("lat", getattr(settings, "FEEDER_LAT", 0)))
+            lat = _fnum(request.query_params.get("lat", getattr(settings, "FEEDER_LAT", 0)))
         except (ValueError, TypeError):
-            lat = float(getattr(settings, "FEEDER_LAT", 0))
+            lat = _fnum(getattr(settings, "FEEDER_LAT", 0))
         try:
-            lon = float(request.query_params.get("lon", getattr(settings, "FEEDER_LON", 0)))
+            lon = _fnum(request.query_params.get("lon", getattr(settings, "FEEDER_LON", 0)))
         except (ValueError, TypeError):
-            lon = float(getattr(settings, "FEEDER_LON", 0))
+            lon = _fnum(getattr(settings, "FEEDER_LON", 0))
         try:
-            radius_nm = float(request.query_params.get("radius", request.query_params.get("radius_nm", 250)))
-            radius_nm = min(radius_nm, 1000)
+            radius_nm = _fnum(request.query_params.get("radius", request.query_params.get("radius_nm", 250)))
+            radius_nm = max(0.0, min(radius_nm, 1000))
         except (ValueError, TypeError):
             radius_nm = 250.0
 
@@ -651,20 +676,16 @@ class AviationViewSet(viewsets.ViewSet):
         lon = request.query_params.get("lon")
         try:
             # Accept both 'radius' and 'radius_nm' for frontend compatibility
-            radius_nm = float(request.query_params.get("radius", request.query_params.get("radius_nm", 100)))
-            radius_nm = min(radius_nm, 1000)  # Cap at 1000nm
+            radius_nm = _fnum(request.query_params.get("radius", request.query_params.get("radius_nm", 100)))
+            radius_nm = max(0.0, min(radius_nm, 1000))  # Cap at 1000nm
         except (ValueError, TypeError):
             radius_nm = 100
-        try:
-            limit = int(request.query_params.get("limit", 500))
-            limit = min(limit, 1000)  # Cap at 1000
-        except (ValueError, TypeError):
-            limit = 500
+        limit = parse_int(request.query_params, "limit", 500, min_value=0, max_value=1000)
 
         # Build cache key from query params (round lat/lon for better cache hits)
         try:
-            lat_rounded = round(float(lat), 2) if lat else None
-            lon_rounded = round(float(lon), 2) if lon else None
+            lat_rounded = round(_fnum(lat), 2) if lat else None
+            lon_rounded = round(_fnum(lon), 2) if lon else None
         except (ValueError, TypeError):
             lat_rounded = None
             lon_rounded = None
@@ -682,8 +703,8 @@ class AviationViewSet(viewsets.ViewSet):
 
         if lat and lon:
             try:
-                lat = float(lat)
-                lon = float(lon)
+                lat = _fnum(lat)
+                lon = _fnum(lon)
                 # True great-circle radius over the geography(Point) geom.
                 queryset = queryset.filter(geom__dwithin=(Point(lon, lat, srid=4326), D(nm=radius_nm)))
             except (ValueError, TypeError):
@@ -724,15 +745,15 @@ class AviationViewSet(viewsets.ViewSet):
         lon = request.query_params.get("lon")
         try:
             # Accept both 'radius' and 'radius_nm' for frontend compatibility
-            radius_nm = float(request.query_params.get("radius", request.query_params.get("radius_nm", 100)))
-            radius_nm = min(radius_nm, 1000)  # Cap at 1000nm
+            radius_nm = _fnum(request.query_params.get("radius", request.query_params.get("radius_nm", 100)))
+            radius_nm = max(0.0, min(radius_nm, 1000))  # Cap at 1000nm
         except (ValueError, TypeError):
             radius_nm = 100
 
         if lat and lon:
             try:
-                lat = float(lat)
-                lon = float(lon)
+                lat = _fnum(lat)
+                lon = _fnum(lon)
                 queryset = queryset.filter(geom__dwithin=(Point(lon, lat, srid=4326), D(nm=radius_nm)))
             except (ValueError, TypeError):
                 pass  # Skip spatial filtering if coordinates invalid
@@ -766,8 +787,8 @@ class AviationViewSet(viewsets.ViewSet):
             return Response({"error": "lat and lon parameters required"}, status=400)
 
         try:
-            lat = float(lat)
-            lon = float(lon)
+            lat = _fnum(lat)
+            lon = _fnum(lon)
         except (ValueError, TypeError):
             return Response({"error": "Invalid lat/lon values"}, status=400)
 
@@ -802,10 +823,10 @@ class AviationViewSet(viewsets.ViewSet):
         from skyspy.services.terrain_elevation import get_elevation_grid
 
         try:
-            north = float(request.query_params.get("north"))
-            south = float(request.query_params.get("south"))
-            east = float(request.query_params.get("east"))
-            west = float(request.query_params.get("west"))
+            north = _fnum(request.query_params.get("north"))
+            south = _fnum(request.query_params.get("south"))
+            east = _fnum(request.query_params.get("east"))
+            west = _fnum(request.query_params.get("west"))
         except (ValueError, TypeError):
             return Response({"error": "north, south, east, west parameters required"}, status=400)
 
@@ -848,10 +869,10 @@ class AviationViewSet(viewsets.ViewSet):
         from skyspy.services import weather_cache
 
         try:
-            north = float(request.query_params.get("north"))
-            south = float(request.query_params.get("south"))
-            east = float(request.query_params.get("east"))
-            west = float(request.query_params.get("west"))
+            north = _fnum(request.query_params.get("north"))
+            south = _fnum(request.query_params.get("south"))
+            east = _fnum(request.query_params.get("east"))
+            west = _fnum(request.query_params.get("west"))
         except (ValueError, TypeError):
             return Response({"error": "north, south, east, west parameters required"}, status=400)
 
@@ -889,8 +910,8 @@ class AviationViewSet(viewsets.ViewSet):
         from skyspy.services import weather_cache
 
         try:
-            lat = float(request.query_params.get("lat"))
-            lon = float(request.query_params.get("lon"))
+            lat = _fnum(request.query_params.get("lat"))
+            lon = _fnum(request.query_params.get("lon"))
         except (ValueError, TypeError):
             return Response({"error": "lat and lon parameters required"}, status=400)
 

@@ -3,6 +3,8 @@ Airspace advisory and boundary refresh tasks.
 """
 
 import contextlib
+import hashlib
+import json
 import logging
 from datetime import UTC, datetime
 
@@ -17,6 +19,57 @@ from skyspy.socketio.utils import sync_emit
 from skyspy.tasks.locks import singleton_task
 
 logger = logging.getLogger(__name__)
+
+# Prefix of the synthesized advisory_id for AWC G-AIRMET rows (see _gairmet_advisory_id).
+GAIRMET_ID_PREFIX = "GA:"
+
+
+def _gairmet_advisory_id(adv: dict) -> str | None:
+    """Stable, unique id for one AWC G-AIRMET feature.
+
+    AWC's ``tag`` ("1C", "4W") is only a per-product sequence label: verified
+    against the live feed, one snapshot carried 18 features tagged "1C" (every
+    freezing-level contour of the ZULU product) and tags repeat across products
+    and forecast hours. Keying ``update_or_create`` on the bare tag collapsed all
+    of those into one row — last write wins — and could raise
+    MultipleObjectsReturned (advisory_id is indexed, not unique), aborting the
+    whole refresh. Qualify the tag with product + forecast hour and a short digest
+    of the hazard/level/geometry so each feature keeps its own row while an
+    unchanged feature still maps to the same id on the next 5-minute refresh.
+    """
+    tag = adv.get("tag")
+    if not tag:
+        return None
+    digest_src = json.dumps(
+        [adv.get("hazard"), adv.get("level"), adv.get("geometryType"), adv.get("validTime"), adv.get("coords")],
+        sort_keys=True,
+        default=str,
+    )
+    digest = hashlib.md5(digest_src.encode(), usedforsecurity=False).hexdigest()[:10]
+    product = str(adv.get("product") or "")[:8]
+    hour = adv.get("forecastHour")
+    return f"{GAIRMET_ID_PREFIX}{product}:{hour if hour is not None else ''}:{str(tag)[:8]}:{digest}"[:50]
+
+
+def _gairmet_level_ft(value) -> int | None:
+    """AWC G-AIRMET ``base``/``top`` -> feet.
+
+    The feed gives these as flight-level strings in HUNDREDS of feet ("240",
+    "400", "060") or "SFC" (verified against the live feed). Storing them
+    verbatim made a FL240-FL400 TURB-HI band read as 240-400 ft, so no cruising
+    aircraft ever overlapped it and the map labelled it FL2-FL4.
+    """
+    if value is None:
+        return None
+    text = str(value).strip().upper()
+    if not text:
+        return None
+    if text in ("SFC", "GND"):
+        return 0
+    try:
+        return int(round(float(text) * 100))
+    except ValueError:
+        return None
 
 
 @shared_task
@@ -71,9 +124,15 @@ def refresh_airspace_advisories():
                         logger.warning(f"Failed to broadcast advisory expiration: {e}")
 
                 # Process new advisories
+                seen_gairmet_ids: set[str] = set()
                 for adv in advisories:
-                    # Use 'tag' as identifier (new API format) or fall back to old format
-                    advisory_id = adv.get("tag") or adv.get("airSigmetId") or adv.get("gairmetId")
+                    # Explicit upstream ids (old API format) win; the new format
+                    # only has a non-unique 'tag', so synthesize a unique id.
+                    advisory_id = adv.get("airSigmetId") or adv.get("gairmetId")
+                    if not advisory_id:
+                        advisory_id = _gairmet_advisory_id(adv)
+                        if advisory_id:
+                            seen_gairmet_ids.add(advisory_id)
                     if not advisory_id:
                         continue
 
@@ -137,14 +196,8 @@ def refresh_airspace_advisories():
                         }
 
                     # Parse altitude - handle new format (base/top as strings) and old format
-                    lower_alt = None
-                    upper_alt = None
-                    if adv.get("base"):
-                        with contextlib.suppress(ValueError, TypeError):
-                            lower_alt = int(adv["base"]) if adv["base"] else None
-                    if adv.get("top"):
-                        with contextlib.suppress(ValueError, TypeError):
-                            upper_alt = int(adv["top"]) if adv["top"] else None
+                    lower_alt = _gairmet_level_ft(adv.get("base"))
+                    upper_alt = _gairmet_level_ft(adv.get("top"))
                     # Fall back to old format
                     if lower_alt is None:
                         lower_alt = adv.get("altitudeLow1")
@@ -167,6 +220,16 @@ def refresh_airspace_advisories():
                             "source_data": adv,
                         },
                     )
+
+                # Drop G-AIRMET rows the feed no longer carries (amended or
+                # superseded geometry gets a new id; the old row would otherwise
+                # linger as a stale duplicate polygon until its expireTime). Only
+                # when the feed actually returned G-AIRMETs, so an empty/partial
+                # response never wipes the table.
+                if seen_gairmet_ids:
+                    AirspaceAdvisory.objects.filter(advisory_id__startswith=GAIRMET_ID_PREFIX).exclude(
+                        advisory_id__in=seen_gairmet_ids
+                    ).delete()
 
             logger.info(f"Refreshed {len(advisories)} airspace advisories")
 
