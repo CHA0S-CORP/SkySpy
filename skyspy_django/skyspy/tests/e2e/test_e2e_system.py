@@ -56,18 +56,26 @@ class TestHealthCheckEndpoints:
         response = api_client.get("/health/")
         assert response.status_code == status.HTTP_200_OK
 
-    def test_health_check_response_structure(self, api_client):
+    def test_health_check_response_structure(self, superuser_client):
         """Test that health check response has correct structure."""
-        response = api_client.get("/health")
+        response = superuser_client.get("/health")
         data = response.json()
 
         assert "status" in data
         assert "services" in data
         assert "timestamp" in data
 
-    def test_health_check_services_include_database(self, api_client):
-        """Test that health check includes database status."""
+    def test_health_check_anonymous_gets_liveness_only(self, api_client):
+        """Anonymous callers get status + timestamp but no per-service breakdown."""
         response = api_client.get("/health")
+        assert response.status_code == status.HTTP_200_OK
+        data = response.json()
+
+        assert set(data) == {"status", "timestamp"}
+
+    def test_health_check_services_include_database(self, superuser_client):
+        """Test that health check includes database status."""
+        response = superuser_client.get("/health")
         data = response.json()
 
         assert "database" in data["services"]
@@ -75,9 +83,9 @@ class TestHealthCheckEndpoints:
         assert "status" in db_status
         assert db_status["status"] in ["up", "down", "degraded"]
 
-    def test_health_check_services_include_cache(self, api_client):
+    def test_health_check_services_include_cache(self, superuser_client):
         """Test that health check includes cache status."""
-        response = api_client.get("/health")
+        response = superuser_client.get("/health")
         data = response.json()
 
         assert "cache" in data["services"]
@@ -85,9 +93,9 @@ class TestHealthCheckEndpoints:
         assert "status" in cache_status
         assert cache_status["status"] in ["up", "down", "degraded"]
 
-    def test_health_check_services_include_celery(self, api_client):
+    def test_health_check_services_include_celery(self, superuser_client):
         """Test that health check includes Celery worker status if configured."""
-        response = api_client.get("/health")
+        response = superuser_client.get("/health")
         data = response.json()
 
         assert "celery" in data["services"]
@@ -95,18 +103,18 @@ class TestHealthCheckEndpoints:
         assert "status" in celery_status
         assert celery_status["status"] in ["up", "down", "unknown", "degraded"]
 
-    def test_health_check_celery_up_with_heartbeat(self, api_client):
+    def test_health_check_celery_up_with_heartbeat(self, superuser_client):
         """Test that Celery status is 'up' when heartbeat is present in cache."""
         cache.set("celery_heartbeat", True, 60)
 
-        response = api_client.get("/health")
+        response = superuser_client.get("/health")
         data = response.json()
 
         assert data["services"]["celery"]["status"] == "up"
 
-    def test_health_check_database_connectivity(self, api_client, db):
+    def test_health_check_database_connectivity(self, superuser_client, db):
         """Test that database connectivity is verified."""
-        response = api_client.get("/health")
+        response = superuser_client.get("/health")
         data = response.json()
 
         # Database should be up in test environment
@@ -114,12 +122,12 @@ class TestHealthCheckEndpoints:
         # Should have latency measurement
         assert "latency_ms" in data["services"]["database"]
 
-    def test_health_check_cache_connectivity(self, api_client):
+    def test_health_check_cache_connectivity(self, superuser_client):
         """Test that cache connectivity is checked."""
         # Set a test value to ensure cache is working
         cache.set("health_check_test", "ok", 10)
 
-        response = api_client.get("/health")
+        response = superuser_client.get("/health")
         data = response.json()
 
         # Cache should be up or degraded depending on backend
@@ -147,11 +155,11 @@ class TestHealthCheckEndpoints:
         response = api_client.get("/health")
         assert response.status_code == status.HTTP_200_OK
 
-    def test_health_check_overall_status_healthy(self, api_client, db):
+    def test_health_check_overall_status_healthy(self, superuser_client, db):
         """Test that overall status is 'healthy' when all services are up."""
         cache.set("celery_heartbeat", True, 60)
 
-        response = api_client.get("/health")
+        response = superuser_client.get("/health")
         data = response.json()
 
         # If all critical services are up, overall status should be healthy
@@ -271,15 +279,24 @@ class TestSystemStatusEndpoint:
         assert isinstance(data["safety_event_count"], int)
         assert data["safety_event_count"] >= 1
 
-    def test_status_includes_location(self, api_client):
+    def test_status_includes_location(self, superuser_client):
         """Test that status includes feeder location."""
-        response = api_client.get("/api/v1/system/status")
+        response = superuser_client.get("/api/v1/system/status")
         data = response.json()
 
         assert "location" in data
         if data["location"]:
             assert "latitude" in data["location"] or "lat" in data["location"]
             assert "longitude" in data["location"] or "lon" in data["location"]
+
+    def test_status_strips_sensitive_fields_for_anonymous(self, api_client):
+        """Anonymous callers never see feeder location or infrastructure detail."""
+        response = api_client.get("/api/v1/system/status")
+        assert response.status_code == status.HTTP_200_OK
+        data = response.json()
+
+        for field in ["location", "worker_pid", "celery_tasks", "antenna", "libacars"]:
+            assert field not in data
 
     def test_status_with_cached_aircraft_data(self, api_client, cached_aircraft):
         """Test status endpoint with aircraft data in cache."""
@@ -315,30 +332,38 @@ class TestSystemHealthDetailEndpoint:
         response = api_client.get("/api/v1/system/health")
         assert response.status_code == status.HTTP_200_OK
 
-    def test_health_detail_includes_database_stats(self, api_client, db):
+    def test_health_detail_includes_database_stats(self, superuser_client, db):
         """Test that detailed health includes database stats."""
-        response = api_client.get("/api/v1/system/health")
+        response = superuser_client.get("/api/v1/system/health")
         data = response.json()
 
         # Should have database service info
         assert "services" in data
         assert "database" in data["services"]
 
-    def test_health_detail_database_latency(self, api_client, db):
-        """Test that database latency is measured."""
+    def test_health_detail_anonymous_gets_liveness_only(self, api_client):
+        """Anonymous callers do not see the per-service breakdown."""
         response = api_client.get("/api/v1/system/health")
+        assert response.status_code == status.HTTP_200_OK
+        data = response.json()
+
+        assert set(data) == {"status", "timestamp"}
+
+    def test_health_detail_database_latency(self, superuser_client, db):
+        """Test that database latency is measured."""
+        response = superuser_client.get("/api/v1/system/health")
         data = response.json()
 
         db_info = data["services"]["database"]
         assert "latency_ms" in db_info
         assert isinstance(db_info["latency_ms"], (int, float))
 
-    def test_health_detail_cache_stats(self, api_client):
+    def test_health_detail_cache_stats(self, superuser_client):
         """Test that detailed health includes cache stats."""
         # Set some cache values
         cache.set("test_key", "test_value", 60)
 
-        response = api_client.get("/api/v1/system/health")
+        response = superuser_client.get("/api/v1/system/health")
         data = response.json()
 
         cache_info = data["services"]["cache"]
@@ -364,47 +389,52 @@ class TestSystemHealthDetailEndpoint:
 class TestSystemInfoEndpoint:
     """Tests for GET /api/v1/system/info endpoint."""
 
-    def test_info_returns_200(self, api_client):
+    def test_info_returns_200(self, superuser_client):
         """Test that info endpoint returns 200 OK."""
-        response = api_client.get("/api/v1/system/info")
+        response = superuser_client.get("/api/v1/system/info")
         assert response.status_code == status.HTTP_200_OK
 
-    def test_info_includes_version(self, api_client):
-        """Test that info includes version."""
+    def test_info_requires_authentication(self, api_client):
+        """Anonymous callers are denied the API surface map."""
         response = api_client.get("/api/v1/system/info")
+        assert response.status_code == status.HTTP_401_UNAUTHORIZED
+
+    def test_info_includes_version(self, superuser_client):
+        """Test that info includes version."""
+        response = superuser_client.get("/api/v1/system/info")
         data = response.json()
 
         assert "version" in data
         assert isinstance(data["version"], str)
 
-    def test_info_includes_environment(self, api_client):
+    def test_info_includes_environment(self, superuser_client):
         """Test that info includes environment info."""
-        response = api_client.get("/api/v1/system/info")
+        response = superuser_client.get("/api/v1/system/info")
         data = response.json()
 
         # May be 'environment' or included in other fields
         assert "name" in data or "environment" in data
 
-    def test_info_includes_feature_flags(self, api_client):
+    def test_info_includes_feature_flags(self, superuser_client):
         """Test that info includes feature flags."""
-        response = api_client.get("/api/v1/system/info")
+        response = superuser_client.get("/api/v1/system/info")
         data = response.json()
 
         # Feature flags may be in 'features', 'flags', or 'endpoints'
         has_features = any(key in data for key in ["features", "endpoints", "capabilities"])
         assert has_features or response.status_code == status.HTTP_200_OK
 
-    def test_info_includes_auth_mode_configuration(self, api_client):
+    def test_info_includes_auth_mode_configuration(self, superuser_client):
         """Test that info includes auth mode configuration."""
-        response = api_client.get("/api/v1/system/info")
+        response = superuser_client.get("/api/v1/system/info")
         response.json()
 
         # Auth configuration may be available at this endpoint or at /api/v1/auth/config
         assert response.status_code == status.HTTP_200_OK
 
-    def test_info_includes_endpoints_documentation(self, api_client):
+    def test_info_includes_endpoints_documentation(self, superuser_client):
         """Test that info includes available endpoints."""
-        response = api_client.get("/api/v1/system/info")
+        response = superuser_client.get("/api/v1/system/info")
         data = response.json()
 
         assert "endpoints" in data
@@ -423,11 +453,16 @@ class TestSystemInfoEndpoint:
 class TestPrometheusMetricsEndpoint:
     """Tests for GET /metrics endpoint."""
 
-    def test_metrics_endpoint_exists(self, api_client):
+    def test_metrics_endpoint_exists(self, superuser_client):
         """Test that metrics endpoint exists."""
-        response = api_client.get("/metrics")
+        response = superuser_client.get("/metrics")
         # Should return 200 if enabled, 503 if disabled
         assert response.status_code in [status.HTTP_200_OK, status.HTTP_503_SERVICE_UNAVAILABLE]
+
+    def test_metrics_requires_authentication(self, api_client):
+        """Anonymous callers cannot scrape metrics."""
+        response = api_client.get("/metrics")
+        assert response.status_code == status.HTTP_401_UNAUTHORIZED
 
     @override_settings(PROMETHEUS_ENABLED=True)
     def test_metrics_returns_prometheus_format_when_enabled(self, api_client):
@@ -830,12 +865,12 @@ class TestSystemErrorHandling:
                 # Should have an error message
                 assert "error" in data or "detail" in data or "message" in data
 
-    def test_health_check_reports_degraded_state(self, api_client):
+    def test_health_check_reports_degraded_state(self, superuser_client):
         """Test that health check reports degraded state appropriately."""
         # Remove celery heartbeat to simulate partial failure
         cache.delete("celery_heartbeat")
 
-        response = api_client.get("/health")
+        response = superuser_client.get("/health")
         data = response.json()
 
         # Celery should show as unknown or down without heartbeat
@@ -1082,10 +1117,10 @@ class TestSystemEdgeCases:
         assert data["alert_history_count"] == 0
         assert data["total_sessions"] == 0
 
-    def test_status_with_null_location(self, api_client):
+    def test_status_with_null_location(self, superuser_client):
         """Test status when location is not configured."""
         with override_settings(FEEDER_LAT=None, FEEDER_LON=None):
-            response = api_client.get("/api/v1/system/status")
+            response = superuser_client.get("/api/v1/system/status")
             data = response.json()
 
             # Location should be present but may be null/empty

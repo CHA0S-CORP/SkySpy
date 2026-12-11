@@ -298,6 +298,10 @@ jobs:
       - uses: golangci/golangci-lint-action@v6
         with:
           version: latest
+          # Build the linter with the job's Go toolchain: the prebuilt v1
+          # binary is compiled with an older Go and cannot typecheck a newer
+          # standard library ("file requires newer Go version").
+          install-mode: goinstall
           working-directory: skyspy-go
       - name: Check gofmt
         working-directory: skyspy-go

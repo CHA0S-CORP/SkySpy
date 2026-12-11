@@ -593,7 +593,9 @@ def _fetch_awc_data(endpoint: str, params: dict) -> dict | list:
         return response.json() if response.text else []
     except (httpx.HTTPError, ValueError, KeyError, TypeError, ConnectionError, OSError) as e:
         logger.error(f"AWC API request failed for {endpoint}: {e}")
-        return {"error": str(e)}
+        # Generic marker only: some callers pass this through to API clients,
+        # and the exception text can carry upstream URLs / internals.
+        return {"error": "awc_request_failed"}
 
 
 def fetch_and_store_pireps(bbox: str = "24,-130,50,-60", hours: int = 6) -> int:

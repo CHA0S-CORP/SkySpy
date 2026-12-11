@@ -196,24 +196,24 @@ def _is_safe_host(hostname: str) -> bool:
                 addr_info = socket.getaddrinfo(hostname, None)
             except (socket.gaierror, OSError) as e:
                 # Fail closed: if we can't resolve it, we can't validate it
-                logger.warning(f"Blocked URL with unresolvable hostname {hostname}: {e}")
+                logger.warning(f"Blocked notification URL: hostname did not resolve ({type(e).__name__})")
                 return False
 
             for _family, _type, _proto, _canonname, sockaddr in addr_info:
                 try:
                     resolved = ipaddress.ip_address(sockaddr[0])
                 except ValueError:
-                    logger.warning(f"Blocked URL: unparseable resolved address for {hostname}")
+                    logger.warning("Blocked notification URL: unparseable resolved address")
                     return False
                 if _is_blocked_ip(resolved):
-                    logger.warning(f"Blocked URL: hostname {hostname} resolves to private IP {resolved}")
+                    logger.warning("Blocked notification URL: hostname resolves to a private/internal address")
                     return False
 
             return True
 
         # Literal IP address - check against blocked ranges
         if _is_blocked_ip(ip):
-            logger.warning(f"Blocked URL targeting private IP: {hostname}")
+            logger.warning("Blocked notification URL: targets a private/internal IP")
             return False
 
         return True
